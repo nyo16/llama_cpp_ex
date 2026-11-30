@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.8.75
+
+llama.cpp bumped to `8d0323c85` (b12865+6), 81 commits from `436d7e81c`
+(b12788+2). The NIF needs no change: `llama.h`, `llama-ext.h`,
+`speculative.h` and the default model/context params are unchanged.
+`common.h` adds `json_schema` to `common_params_sampling` and `chat.h` only
+rewords two comments. `ggml.h` adds `ggml_mul_mat_ext` /
+`ggml_mul_mat_id_ext` (FP8 and NVFP4 weight scales, #28898) and renames the
+flash-attention sink and bias setters (#33178); the NIF calls none of them.
+`src/llama-vocab.cpp` is untouched (`unicode.cpp` only gets faster,
+#33164), so `input_tokenize.cpp` needs nothing. No decision code changed
+upstream, so `decision.cpp` stays "Ported at" `225a5345b`.
+
+Checked on an M1 Max (Metal): the default suite on a default build and on an
+`LLAMA_RPC=1` build; `:smoke`, `:tools`, `:embeddings` (Qwen3-Embedding and
+embeddinggemma-2), `:slow`, `:decision`, `:decision_clef`, `:mtp`
+(Qwen3.6-27B), `:mtp_sidecar` (Qwen3.8-27B), `:dflash` (Inkling-2-Mini Q8_0
+with Inkling-2-Mini-DFlash2) and `test/vm_exit_test.exs`; and
+`scripts/decision_compare.exs` — ALL MATCH on 9 models against llama-server
+at the same commit. Not run on a DGX Spark.
+
+### Changed
+
+- **RPC**: the protocol stays 10.0.2, but FP8 and NVFP4 models now carry
+  their weight and activation scales as extra sources of `MUL_MAT` /
+  `MUL_MAT_ID` (#28898). A v0.8.74 worker ignores them; run worker and
+  client from the same release.
+- **Embeddings**: BERT models converted with a Sentence Transformers dense
+  projection (#33280) output `n_embd_out` values; `LlamaCppEx.Embedding`
+  already sizes its output by `n_embd_out`.
+- **Chat templates**: Jinja negative string indexing (#33370) and
+  `replace` with `count=0` (#33319) now behave as in Python.
+
+### Upstream
+
+- From the 81 commits:
+  - Models: MiniCPM5 MoE (#32644), Inkling 2 expands tau after the
+    embeddings (#33186) and converts NVFP4 checkpoints as-is (#33062),
+    BERT dense projections (#33280), a per-model YaRN attention factor
+    (#33314), K2 Horizon tool calls inside the thought block (#32993).
+  - Graph: recurrent states are read in place instead of copied (#30139);
+    the MoE expert cache accepts experts chosen on another backend
+    (#33133).
+  - Metal: ADD chain fusion no longer depends on the batch size, which
+    aborted on an unexpected graph reallocation (#33217); one thread per
+    row for short `soft_max`/`sum_rows` (#33189); fused-node concurrency
+    check (#33175).
+  - CUDA/HIP: flash attention with an indexed bias (#33063), Inkling 2
+    fusions (#33060), NVFP4 MMQ stream-k over-read (#33136), `ADD_ID`
+    beyond 65535 tokens (#33162), dp4a MMQ hint on CUDA 13 (#33064).
+  - ggml: FP8/NVFP4 quant scales (#28898), `CONCAT` backward (#32151),
+    tensor parallelism can place a tensor on one device (#32983).
+  - Vulkan, SYCL, Hexagon, OpenCL, WebGPU, zDNN and server/UI work.
+
 ## v0.8.74
 
 llama.cpp bumped to `436d7e81c` (b12627+163), 66 commits from `e8906e6b0`

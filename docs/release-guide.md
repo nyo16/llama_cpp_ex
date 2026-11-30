@@ -499,6 +499,23 @@ one-entry `model.safetensors.index.json` is enough, so the 19.5 GB checkpoint
 does not have to be downloaded (fetch the tensor with an HTTP range request
 from the safetensors header's offsets).
 
+Re-checked at `8d0323c85` (b12865+6), covering the 81 commits from
+`436d7e81c`, as a source diff: #1, #2 and #3 are as above.
+`ggml-cpu/CMakeLists.txt`, `ggml-rpc` and `ggml-rpc.h` were not touched, so
+`ggml_backend_rpc_start_server` still returns `void` and the RPC protocol
+stays 10.0.2 with `GGML_OP_COUNT` 101. The `ggml-cuda.cu` diff is the FP8 /
+NVFP4 quant scales (#28898), CUDA 13 MMQ hints (#33064) and a cached device
+type (#33142); `ggml_backend_cuda_comm_init` is untouched. Not re-measured:
+no Spark for this bump. No decision code changed, so the port stays "Ported
+at" `225a5345b`.
+
+#28898 rides on existing ops, as `kv_rows` did: `ggml_mul_mat_ext` and
+`ggml_mul_mat_id_ext` are `MUL_MAT` / `MUL_MAT_ID` with a weight scale and
+an activation scale in `src[2]` / `src[3]`, which FP8 and NVFP4 models now
+load from the GGUF. A v0.8.74 worker reads neither, so run worker and
+client from the same release. `GGML_BACKEND_SPLIT_AXIS_NONE` becomes a
+public split axis (#32983) without changing its value.
+
 | # | Upstream defect | Our workaround | Still needed? |
 |---|---|---|---|
 | 1 | `GGML_NATIVE=ON` makes ggml's `-mcpu=native` probe resolve to **base ARMv8-A** on Cortex-X925/A725 with GCC 13.3 — silently, with a soft CMake warning and exit 0. Costs every `sdot`/`smmla`/SVE kernel. | `LLAMA_CPU_ARM_ARCH` + `LLAMA_CUDA_ARCH` in the `Makefile`, which must be set together. See [DGX Spark](dgx-spark.md) and [Cross-Platform Builds](cross-platform-builds.md). | `scripts/spark/verify-build-flags.sh` on an aarch64 host. If a default build (no `LLAMA_CPU_ARM_ARCH`) now reports non-zero `sdot`/`smmla`, upstream fixed the probe. |
