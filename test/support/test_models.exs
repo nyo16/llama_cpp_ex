@@ -41,8 +41,8 @@ defmodule LlamaCppEx.TestModels do
     # are small enough for CI.
     decision_laya: {"LLAMA_SMOKE_DECISION_LAYA_MODEL", "a laya decision"},
     decision_openjev: {"LLAMA_SMOKE_DECISION_OPENJEV_MODEL", "an openjev decision"},
-    # The joint readout: every question in one prompt, one score row per
-    # option. No tiny test model exists, so this is the real Clef Flash (9B,
+    # The joint readout: every question in one prompt, one score per option
+    # span. No tiny test model exists, so this is the real Clef Flash (9B,
     # e.g. bartowski/Cloudflare_clef-flash-GGUF Q4_K_M or ggml-org/Clef-Flash-GGUF)
     # behind its own tag.
     decision_clef: {"LLAMA_SMOKE_DECISION_CLEF_MODEL", "a clef decision"}

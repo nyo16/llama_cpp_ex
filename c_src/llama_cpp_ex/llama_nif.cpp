@@ -631,13 +631,13 @@ bool rpc_wait_until_listening(const std::string& host, const std::string& port, 
 // the major version (the server's "client needs upgrade to protocol v%d.x"),
 // so a major bump stops the build here instead of failing every probe at run
 // time.
-static_assert(RPC_PROTO_MAJOR_VERSION == 10,
+static_assert(RPC_PROTO_MAJOR_VERSION == 11,
               "RPC protocol major changed: re-check rpc_probe_hello against "
               "rpc_msg_hello_req/rsp and RPC_CMD_HELLO in ggml-rpc.cpp");
 
 constexpr uint8_t kRpcCmdHello = 14;      // static_assert'ed stable upstream
 constexpr size_t kRpcConnCapsSize = 24;   // transport.h RPC_CONN_CAPS_SIZE
-// rpc_msg_hello_rsp: major, minor, patch, padding, conn_caps[24]
+// rpc_msg_hello_rsp: major, minor, patch, flags, conn_caps[24]
 constexpr size_t kRpcHelloRspSize = 4 + kRpcConnCapsSize;
 
 bool rpc_send_all(int fd, const void* data, size_t len) {

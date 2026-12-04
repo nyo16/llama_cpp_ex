@@ -2,8 +2,8 @@ defmodule LlamaCppEx.DecisionClefTest do
   @moduledoc """
   The clef readout against a real Clef Flash, behind `:decision_clef`.
 
-  Clef decides every question of a request jointly, in one prompt, reading the
-  score of option i from the embeddings output at row i. No tiny random-weight
+  Clef decides every question of a request jointly, in one prompt, reading one
+  score from the pooled output for each option span. No tiny random-weight
   clef exists, so unlike `LlamaCppEx.DecisionTest` this runs the real 9B model
   (Cloudflare/clef-flash; bartowski/Cloudflare_clef-flash-GGUF or
   ggml-org/Clef-Flash-GGUF) and asserts what it answers, not just the shape.

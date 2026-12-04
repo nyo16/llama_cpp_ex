@@ -144,6 +144,19 @@ defmodule LlamaCppEx.DecisionTest do
     end
   end
 
+  # The raw request accepts "audio" as an alias of "files". Without libmtmd
+  # a clip must be rejected, not silently dropped from what the model sees.
+  test "rejects the top-level audio alias", %{decision_laya: decision} do
+    request = %{
+      state: @state,
+      questions: %{q: %{type: "noul", instructions: "Is the caller angry?"}},
+      audio: ["data:audio/wav;base64,AAAA"]
+    }
+
+    assert {:error, "audio input is not supported: LlamaCppEx is built without libmtmd"} =
+             LlamaCppEx.NIF.decision_decide(decision.ref, JSON.encode!(request))
+  end
+
   # openjev evaluates the prompt prefix the questions share once and copies it
   # to a second sequence per question. Asking one question at a time leaves
   # nothing to share, so it takes the plain path; the two must agree, because

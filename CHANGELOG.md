@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.8.76
+
+llama.cpp bumped from `8d0323c85` to `59b716523` (102 commits).
+
+- **Qwen4**: adds text inference for Qwen4-35B-A3B GGUFs, including the
+  `qwen4` tokenizer and chat template (#33626). For split GGUFs, keep all
+  shards together and pass the first shard to `LlamaCppEx.load_model/2`.
+- **RPC**: the protocol changes from 10.0.2 to 11.0.0 so clients can ask
+  workers which operations they support (#32532). Upgrade clients and
+  workers together. The client's allocation-size cache now distinguishes
+  different source tensor sizes (#33611).
+- **Decisions**: joint decision heads now read option scores by pool span
+  rather than by token row (#33305). Clef Omni supports text-only requests;
+  the binding does not load media projectors.
+
 ## v0.8.75
 
 llama.cpp bumped to `8d0323c85` (b12865+6), 81 commits from `436d7e81c`
