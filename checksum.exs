@@ -1,10 +1,10 @@
 %{
-  "llama_cpp_ex-nif-2.17-aarch64-apple-darwin-0.8.75.tar.gz" => "sha256:b09f3e4e9bb2eca66436f8f03038efd93e5c753fa5d7910c884688d3dda060b9",
-  "llama_cpp_ex-nif-2.17-x86_64-linux-gnu-0.8.75.tar.gz" => "sha256:00f300db77c8809aafdc6c29f1667430f7dd685c657297cf5efdab819cd6a843",
-  "llama_cpp_ex-nif-2.17-x86_64-linux-gnu-cu12-0.8.75.tar.gz" => "sha256:547c30bef8a5624b5a04f01a4650bbf479d2cdf73f07354a966430e2590b5bd2",
-  "llama_cpp_ex-nif-2.17-x86_64-linux-gnu-cu13-0.8.75.tar.gz" => "sha256:e265d6dbb2bf3707c79b380dd172c0515b12b034d2c9e372b38bb316494406d0",
-  "llama_cpp_ex-nif-2.18-aarch64-apple-darwin-0.8.75.tar.gz" => "sha256:68ac072b7e41a4c39cc3c7f6cc8518aa8bdcfb3de0e57bfb8f0d86eb6a50fc62",
-  "llama_cpp_ex-nif-2.18-x86_64-linux-gnu-0.8.75.tar.gz" => "sha256:a0d950d71ca9be4ac72d5ed0d6802ace673fd6c8c68006485dd22bf6ec1d4ced",
-  "llama_cpp_ex-nif-2.18-x86_64-linux-gnu-cu12-0.8.75.tar.gz" => "sha256:7baa4e5dd89a243a6a7917dceb5840197f4a970dbba6efed93988e475c6d527d",
-  "llama_cpp_ex-nif-2.18-x86_64-linux-gnu-cu13-0.8.75.tar.gz" => "sha256:a89c3f2c4cc27f0e9aa796fb34d14c380f3e05f958a835c211852c29ba528f14",
+  "llama_cpp_ex-nif-2.17-aarch64-apple-darwin-0.8.76.tar.gz" => "sha256:093f044a651a645b8810ef4631b835ae18abd31c3ec8b51494d0199f26d433e4",
+  "llama_cpp_ex-nif-2.17-x86_64-linux-gnu-0.8.76.tar.gz" => "sha256:0d46ea82fa97b0535e687f5b5988b50747b4243412c35eab896edb274fccde68",
+  "llama_cpp_ex-nif-2.17-x86_64-linux-gnu-cu12-0.8.76.tar.gz" => "sha256:3f1db7f55bd17e331aca512e318b80c10e5d41066127b896169f2893354f94b9",
+  "llama_cpp_ex-nif-2.17-x86_64-linux-gnu-cu13-0.8.76.tar.gz" => "sha256:62bd65fb0f8de9c1e1970860c8fef6fe001e518e2a057175b01b6ffa48e44b7a",
+  "llama_cpp_ex-nif-2.18-aarch64-apple-darwin-0.8.76.tar.gz" => "sha256:95ce49ed5f6d4da3def82bfd9642c4ba2b069bb3348cb5a4abcb241f82ad8da9",
+  "llama_cpp_ex-nif-2.18-x86_64-linux-gnu-0.8.76.tar.gz" => "sha256:981da3a7679889efcf6e648820003b333d69f75965a6f50dcbd1a0a78a3b533e",
+  "llama_cpp_ex-nif-2.18-x86_64-linux-gnu-cu12-0.8.76.tar.gz" => "sha256:6e88bac0a7442c50e19adff57ecb08dd4744e7222fc1156b920b5c4e3fb161ac",
+  "llama_cpp_ex-nif-2.18-x86_64-linux-gnu-cu13-0.8.76.tar.gz" => "sha256:02268788f3054879506cf7ab3affb13381d8f205a912a176400dce4cb5bee28a",
 }
