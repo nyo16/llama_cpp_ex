@@ -137,7 +137,7 @@ the decision paths of `tools/server/server-context.cpp` (`send_decision`, the
 "outputs of a decision are read from one batch" rules, the `/v1/systemone`
 handler). It also mirrors the decision branch of `common_init_result` in
 `common/common.cpp`, which decides the context shape, and uses
-`llama_decision_order` from `src/llama-ext.h`, a staging header outside
+`llama_pool_span_type` from `src/llama-ext.h`, a staging header outside
 `include/`. None of this is a public API, so a bump can change it with no
 header break and the port keeps compiling against the old behaviour. Diff it:
 
@@ -515,6 +515,10 @@ an activation scale in `src[2]` / `src[3]`, which FP8 and NVFP4 models now
 load from the GGUF. A v0.8.74 worker reads neither, so run worker and
 client from the same release. `GGML_BACKEND_SPLIT_AXIS_NONE` becomes a
 public split axis (#32983) without changing its value.
+
+At `59b716523`, RPC moves to protocol 11.0.0: `SUPPORTS_OP` (#32532)
+lets the client query a worker's capabilities. A 10.x worker is incompatible.
+The server start function still returns `void`.
 
 | # | Upstream defect | Our workaround | Still needed? |
 |---|---|---|---|

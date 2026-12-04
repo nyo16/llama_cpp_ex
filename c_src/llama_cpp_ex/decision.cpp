@@ -2,7 +2,7 @@
 // of tools/server/server-context.cpp (send_decision, the batch layout rules and
 // the /v1/systemone handler). See decision.h for scope.
 //
-// Ported at 225a5345b. Functions that are upstream's carry its name in a
+// Ported at 59b716523. Functions that are upstream's carry its name in a
 // trailing comment so a bump can diff them one by one; everything below the
 // "evaluation" banner replaces server slots and is ours.
 
@@ -13,14 +13,15 @@
 #include "common.h"
 #include "json.h"
 
-// Staging API, not part of include/llama.h. Only the enum is used: the order of
-// each batch entry is applied by common_batch::get_sub_batch.
+// Staging API, not part of include/llama.h: common_batch applies the spans
+// and attention scopes; llama_get_embeddings_pool_span reads each option.
 #include "../../vendor/llama.cpp/src/llama-ext.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
@@ -65,13 +66,12 @@ struct decision_task {
     // if set, embeddings is [q | k], and the output is instead the scaled dot product of q[pointer] and k[marker]
     int32_t                  pointer = -1;
 
-    // for a joint head: one value per prompt token, see llama_batch_ext_set_decision_order()
-    // the scores are the first n_scores rows of the embeddings
-    std::vector<int32_t> order;
-    int32_t              n_scores = 0;
+    // joint head: span ID of each token (0 if unmarked), type of span k at index k - 1
+    std::vector<int32_t>              span;
+    std::vector<llama_pool_span_type> span_types;
 
-    // one value per prompt token, see llama_batch_ext_set_decision_group()
-    std::vector<int32_t> group;
+    // packed questions: 0 for the shared state, k > 0 for question k
+    std::vector<int32_t> attn_scope;
 
     // first prompt position that is read, -1 if none
     int32_t pos_first() const {
@@ -79,8 +79,8 @@ struct decision_task {
         for (const int32_t marker : markers) {
             pos = pos < 0 ? marker : std::min(pos, marker);
         }
-        for (size_t i = 0; i < order.size(); i++) {
-            if (order[i] != 0) {
+        for (size_t i = 0; i < span.size(); i++) {
+            if (span[i] != 0) {
                 return pos < 0 ? (int32_t) i : std::min(pos, (int32_t) i);
             }
         }
@@ -695,7 +695,8 @@ std::string model_type(const llama_model * model) {
 
 // Mirrors the decision branch of common_init_result::common_init_result.
 bool type_reads_embeddings(const std::string & type) {
-    return type == "laya" || type == "kev" || type == "clef" || type == "lfm2-d1-omni" || type == "vllm-decision2";
+    return type == "laya" || type == "kev" || type == "clef" || type == "cloudflare-clef-omni" ||
+           type == "lfm2-d1-omni" || type == "vllm-decision2";
 }
 
 // Mirrors server_decision_context::can_share_prompt.
@@ -766,7 +767,7 @@ struct Engine::Impl {
     }
 
     bool is_joint() const {
-        return type == COMMON_DECISION_TYPE_CLEF;
+        return type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_CLEF_OMNI;
     }
 
     bool is_lfm3_d1() const {
@@ -774,7 +775,7 @@ struct Engine::Impl {
     }
 
     bool reads_embeddings() const {
-        return type == COMMON_DECISION_TYPE_LAYA || type == COMMON_DECISION_TYPE_KEV || type == COMMON_DECISION_TYPE_CLEF ||
+        return type == COMMON_DECISION_TYPE_LAYA || type == COMMON_DECISION_TYPE_KEV || is_joint() ||
                type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || type == COMMON_DECISION_TYPE_VLLM_DECISION2;
     }
 
@@ -895,7 +896,7 @@ struct Engine::Impl {
                 throw std::runtime_error("decision model has no valid max_head_tokens");
             }
             n_options_max = 255;
-        } else if (model_type == COMMON_DECISION_TYPE_CLEF) {
+        } else if (model_type == COMMON_DECISION_TYPE_CLEF || model_type == COMMON_DECISION_TYPE_CLEF_OMNI) {
             n_options_max   = 255;
             noul_true_first = true;
             choice_sorted   = true;
@@ -1099,8 +1100,8 @@ struct Engine::Impl {
         if (body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
             throw std::invalid_argument("\"videos\" is not supported");
         }
-        // "images" is an alias of "files"
-        for (const char * key : {"files", "images"}) {
+        // "images" and "audio" are aliases of "files"
+        for (const char * key : {"files", "images", "audio"}) {
             if (!body.contains(key) || body.at(key).is_null()) {
                 continue;
             }
@@ -1108,7 +1109,7 @@ struct Engine::Impl {
                 throw std::invalid_argument(string_format("\"%s\" must be an array", key));
             }
             if (!body.at(key).empty()) {
-                throw reject("image");
+                throw reject(std::strcmp(key, "audio") == 0 ? "audio" : "image");
             }
         }
 
@@ -1765,8 +1766,8 @@ struct Engine::Impl {
         if (n_first >= task.tokens.size()) {
             throw std::runtime_error("unexpected layout of the decision prompt");
         }
-        task.group.assign(task.tokens.size(), 0);
-        std::fill(task.group.end() - n_first, task.group.end(), 1);
+        task.attn_scope.assign(task.tokens.size(), 0);
+        std::fill(task.attn_scope.end() - n_first, task.attn_scope.end(), 1);
         task.label_pos.assign(task.label_groups.size(), task.tokens.size() - 1);
 
         for (size_t k = 1; k < questions.size(); k++) {
@@ -1778,7 +1779,7 @@ struct Engine::Impl {
             pieces.insert(pieces.end(), tail.begin(), tail.end());
             for (const llama_token token : tokenize_pieces(pieces)) {
                 task.tokens.push_back(token);
-                task.group.push_back(k + 1);
+                task.attn_scope.push_back(k + 1);
             }
 
             std::vector<std::string>  texts;
@@ -1834,38 +1835,45 @@ struct Engine::Impl {
         const auto pieces = prompt.split(CLEF_SEP);
 
         size_t i_question = 0;
+        size_t n_scores   = 0;
         for (size_t i_piece = 0; i_piece < pieces.size(); i_piece++) {
             auto [begin, end] = pieces[i_piece];
-            int32_t order = LLAMA_DECISION_ORDER_NONE;
+            llama_pool_span_type span_type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
             if (prompt.starts_with(begin, end, CLEF_MARK_QUESTION)) {
                 begin += CLEF_MARK_QUESTION.size();
                 if (i_question >= questions.size()) {
                     throw invalid;
                 }
                 switch (questions[i_question++].type) {
-                    case QUESTION_NOUL:   order = LLAMA_DECISION_ORDER_QUESTION_NOUL;   break;
-                    case QUESTION_CHOICE: order = LLAMA_DECISION_ORDER_QUESTION_CHOICE; break;
-                    case QUESTION_SCORE:  order = LLAMA_DECISION_ORDER_QUESTION_SCORE;  break;
+                    case QUESTION_NOUL:   span_type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
+                    case QUESTION_CHOICE: span_type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
+                    case QUESTION_SCORE:  span_type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
                 }
             } else if (prompt.starts_with(begin, end, CLEF_MARK_OPTION)) {
                 begin += CLEF_MARK_OPTION.size();
-                order = LLAMA_DECISION_ORDER_OPTION;
-                task.n_scores++;
+                span_type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
+                n_scores++;
             }
 
             const llama_tokens piece_tokens = tokenize_prompt(prompt, begin, end);
-            if (order != LLAMA_DECISION_ORDER_NONE && piece_tokens.empty()) {
+            if (span_type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
                 throw std::invalid_argument("the instructions and the options of a question must not be empty");
             }
             task.tokens.insert(task.tokens.end(), piece_tokens.begin(), piece_tokens.end());
-            task.order.resize(task.tokens.size(), order);
+
+            int32_t span = 0;
+            if (span_type != LLAMA_POOL_SPAN_TYPE_DEFAULT) {
+                task.span_types.push_back(span_type);
+                span = task.span_types.size();
+            }
+            task.span.resize(task.tokens.size(), span);
         }
 
         size_t n_options = 0;
         for (const auto & question : questions) {
             n_options += question.options.size();
         }
-        if (i_question != questions.size() || (size_t) task.n_scores != n_options) {
+        if (i_question != questions.size() || n_scores != n_options) {
             throw invalid;
         }
         return task;
@@ -1913,7 +1921,7 @@ struct Engine::Impl {
             if (s.size() != n) {
                 throw std::runtime_error("decision result does not match the number of options");
             }
-            // a joint head returns NaN if it could not use the decision order, +inf would make the softmax NaN
+            // a joint head returns NaN if it could not use the spans; +inf would make the softmax NaN
             if (std::any_of(s.begin(), s.end(), [](float v) { return std::isnan(v) || v == INFINITY; })) {
                 throw std::runtime_error("the model could not evaluate the decision");
             }
@@ -2027,7 +2035,7 @@ struct Engine::Impl {
     // lfm2-d1-omni score markers anywhere in it; clef's joint head reads the
     // whole batch).
     int32_t first_output(const decision_task & task) const {
-        if (type == COMMON_DECISION_TYPE_LAYA || type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI) {
+        if (type == COMMON_DECISION_TYPE_LAYA || is_joint() || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI) {
             return 0;
         }
         if (!task.labels.empty()) {
@@ -2092,11 +2100,12 @@ struct Engine::Impl {
                 const bool output = reads_embeddings() || i >= out_from ||
                                     std::binary_search(task.label_pos.begin(), task.label_pos.end(), i);
                 batch.add(task.tokens[i], i, seq, output);
-                if (!task.order.empty()) {
-                    batch.tokens.back().decision_order = task.order[i];
+                if (!task.span.empty() && task.span[i] != 0) {
+                    batch.tokens.back().span      = task.span[i];
+                    batch.tokens.back().span_type = task.span_types[task.span[i] - 1];
                 }
-                if (!task.group.empty()) {
-                    batch.tokens.back().decision_group = task.group[i];
+                if (!task.attn_scope.empty()) {
+                    batch.tokens.back().attn_scope = task.attn_scope[i];
                 }
             }
             const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -2152,10 +2161,12 @@ struct Engine::Impl {
             return pos >= out_from && pos < n_tokens ? llama_get_embeddings_ith(ctx, pos - batch_start) : nullptr;
         };
 
-        // joint head (decision model): the scores are the first output rows of
-        // the batch, and every entry of the batch is an output
-        for (int32_t i = 0; i < task.n_scores; i++) {
-            const float * embd = batch_start + i < n_tokens ? llama_get_embeddings_ith(ctx, i) : nullptr;
+        // Joint heads return one score per option span, in template order.
+        for (size_t i = 0; i < task.span_types.size(); i++) {
+            if (task.span_types[i] != LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
+                continue;
+            }
+            const float * embd = llama_get_embeddings_pool_span(ctx, i + 1);
             if (embd == nullptr) {
                 throw std::runtime_error("failed to get embeddings");
             }

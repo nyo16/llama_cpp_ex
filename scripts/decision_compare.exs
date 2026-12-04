@@ -25,8 +25,8 @@
 #     -DLLAMA_BUILD_SERVER=ON -DLLAMA_UI_GZIP=OFF -DLLAMA_OPENSSL=OFF
 #   cmake --build /tmp/llama-ref -j --target llama-server
 #
-# Serve the model (laya and clef need the prompt in one ubatch, hence -ub; one
-# slot, so no prefix sharing and no batching across questions, hence -np 1):
+# Serve the model (laya and the Clef models need the prompt in one ubatch,
+# hence -ub; one slot, so no batching across questions or prefix sharing):
 #
 #   /tmp/llama-ref/bin/llama-server -m MODEL --port 18081 -c 4096 -b 2048 -ub 2048 -np 1 --no-webui
 #
@@ -95,7 +95,7 @@ requests = [
    }},
   {"single", state, %{"angry" => base["angry"]}},
   # lfm3-d1 packs up to 16 questions after one state (#32553), so 18 make two
-  # packed prompts there; every other type still asks them one by one.
+  # packed prompts there. Clef and Clef Omni decide all 18 jointly.
   {"18 questions", state,
    Map.new(1..18, fn i ->
      {"q#{String.pad_leading(Integer.to_string(i), 2, "0")}",

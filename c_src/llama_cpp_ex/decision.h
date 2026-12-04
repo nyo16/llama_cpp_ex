@@ -28,10 +28,10 @@ namespace llama_cpp_ex::decision {
 // model, otherwise the type as written in the file, supported or not.
 std::string model_type(const llama_model * model);
 
-// True for the types whose scores come from the embeddings output (laya, kev,
-// clef, lfm2-d1-omni, vllm-decision2). Their context needs embeddings on, pooling NONE, and
-// n_batch equal to n_ubatch, which is what upstream's common_init_result
-// forces for them.
+// True for the types whose scores come from embeddings (including option spans):
+// laya, kev, clef, cloudflare-clef-omni, lfm2-d1-omni and vllm-decision2.
+// Their context needs embeddings on, pooling NONE, and n_batch equal to
+// n_ubatch, which is what upstream's common_init_result forces for them.
 bool type_reads_embeddings(const std::string & type);
 
 // True for the types whose prompts share a prefix across the questions of one

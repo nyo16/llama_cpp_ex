@@ -46,7 +46,8 @@ defmodule LlamaCppEx.Decision do
       LFM2 trunk with a decision head, one score per `<|mask|>` marker. It has
       no memory, so every prompt is evaluated in one batch. Accepts a `nil`
       state, and also reads `:noul` descriptions under `"yes"` and `"no"`.
-    * `:clef` - reads every question in one prompt and decides them jointly.
+    * `:clef`, `:cloudflare_clef_omni` - read every question in one prompt
+      and decide them jointly. Clef Omni accepts text here, without a projector.
     * `:vllm_decision2` - clef's joint head, one question per prompt: a Qwen3
       trunk scores each option span against the question span. Strict input:
       the state, instructions and descriptions must be text, a map or a list,
@@ -67,21 +68,23 @@ defmodule LlamaCppEx.Decision do
     * `:criteria` - depends on `:type`:
       * `:choice` - the options, mapping each option key to its description
         (`nil` for none). The number of options is capped by the model: 52
-        for openjev, 255 for laya, clef, pplx-decider, vllm-decision2, vllm-d3,
-        lfm2-d1, lfm2-d1-omni, lfm3-d1, lfm3-d1-omni, granite-switch and
-        h2o-lightning.
+        for openjev, 255 for laya, clef, cloudflare-clef-omni, pplx-decider,
+        vllm-decision2, vllm-d3, lfm2-d1, lfm2-d1-omni, lfm3-d1,
+        lfm3-d1-omni, granite-switch and h2o-lightning.
       * `:score` - a list of 2 to 10 level descriptions, lowest first (1 to
         255 for h2o-lightning).
       * `:noul` - optional; `%{"true" => ..., "false" => ...}` descriptions.
 
-  The questions of a request are answered independently, except with clef,
-  which decides them jointly.
+  Clef and Clef Omni decide the questions of a request jointly. Lfm3-d1 and
+  lfm3-d1-omni pack up to 16 text questions after one state. Other types answer
+  each question independently.
 
-  Order matters to the model: the options of a choice are shown in the order
-  given, and with clef and nimble so are the questions. A map is taken in
-  Elixir's map order (sorted keys for up to 32 entries); pass a keyword list or
-  a list of `{key, value}` tuples to fix the order yourself. Ids and option keys
-  come back exactly as given, atoms included.
+  Order matters to the model: the options of a choice are normally shown in
+  the order given. Clef and Clef Omni sort choice options by key and keep the
+  order of questions, as does nimble for its questions. A map is taken in
+  Elixir's map order (sorted keys for up to 32 entries); pass a keyword list
+  or a list of `{key, value}` tuples to fix the order yourself. Ids and option
+  keys come back exactly as given, atoms included.
 
   ## State
 
@@ -134,18 +137,16 @@ defmodule LlamaCppEx.Decision do
 
   ## Limits
 
-    * Text only. Upstream also takes images (openjev, clef, pplx-decider,
-      vllm-d3, lfm2-d1, lfm2-d1-omni, lfm3-d1, lfm3-d1-omni), videos (lfm3-d1,
-      lfm3-d1-omni) and audio (lfm2-d1-omni, lfm3-d1-omni spoken questions)
-      through libmtmd, which this build does not link; a request with any of
-      them is rejected. For the same reason upstream's
+    * Text only. Upstream supports media on some models (for example, images
+      and audio on Clef Omni). Image, video and audio input need libmtmd,
+      which this build does not link. For the same reason upstream's
       `openbmb-minicpm-ocr-jev` type, which scores an OCR text against two
       images and nothing else, is not supported (`model_type/1` returns
       `:unknown`).
-    * laya, clef, vllm-d3, lfm2-d1-omni, lfm3-d1 and lfm3-d1-omni evaluate the
-      whole prompt in one batch, so it has to fit in `:n_batch` (2048 tokens
-      by default, see `new/2`); vllm-decision2 needs the question, its
-      options and the end of the prompt to fit in one.
+    * Laya, clef, cloudflare-clef-omni, vllm-d3, lfm2-d1-omni, lfm3-d1 and
+      lfm3-d1-omni evaluate the whole prompt in one batch, so it has to fit
+      in `:n_batch` (2048 tokens by default, see `new/2`); vllm-decision2
+      needs the question, its options and the end of the prompt to fit in one.
     * A `%Decision{}` drives one context and is not safe to use from two
       processes at once, like `LlamaCppEx.Context`. Give each process its own,
       or serialize calls through one process.
@@ -163,6 +164,7 @@ defmodule LlamaCppEx.Decision do
           | :nimble
           | :laya
           | :clef
+          | :cloudflare_clef_omni
           | :pplx_decider
           | :lfm2_d1
           | :lfm2_d1_omni
@@ -214,6 +216,7 @@ defmodule LlamaCppEx.Decision do
     "nimble" => :nimble,
     "laya" => :laya,
     "clef" => :clef,
+    "cloudflare-clef-omni" => :cloudflare_clef_omni,
     "pplx-decider" => :pplx_decider,
     "lfm2-d1" => :lfm2_d1,
     "lfm2-d1-omni" => :lfm2_d1_omni,
@@ -227,7 +230,7 @@ defmodule LlamaCppEx.Decision do
 
   # Mirror upstream's common_init_result and can_share_prompt; decision.cpp
   # checks the first of these against the context it is handed.
-  @reads_embeddings [:laya, :kev, :clef, :lfm2_d1_omni, :vllm_decision2]
+  @reads_embeddings [:laya, :kev, :clef, :cloudflare_clef_omni, :lfm2_d1_omni, :vllm_decision2]
   @shares_prompt [
     :openjev,
     :granite_switch,
@@ -268,8 +271,8 @@ defmodule LlamaCppEx.Decision do
   Creates a decision engine on a new context for `model`.
 
   The context is shaped for the model's decision type: laya, kev, clef,
-  lfm2-d1-omni and vllm-decision2 read the embeddings output, so their context
-  has embeddings on and no pooling; the types that share a prompt prefix
+  cloudflare-clef-omni, lfm2-d1-omni and vllm-decision2 read embeddings, so
+  their context has embeddings on and no sequence pooling; types that share a prompt prefix
   across questions (openjev, granite-switch, lev, kev, nimble, pplx-decider,
   vllm-decision2, lfm2-d1, h2o-lightning) get a second sequence to evaluate
   that prefix once per request.
@@ -277,12 +280,12 @@ defmodule LlamaCppEx.Decision do
   ## Options
 
     * `:n_ctx` - Context size. Defaults to `#{@default_n_ctx}`. A prompt holds
-      the state, one question and its options (all questions for clef and
-      nimble, up to 16 questions for lfm3-d1), so a long state needs a larger
-      context.
-    * `:n_batch` - Max tokens per batch. For laya, kev, clef, lfm2-d1-omni,
-      vllm-decision2, vllm-d3, lfm3-d1 and lfm3-d1-omni it is also the
-      micro-batch size and caps the prompt that can be evaluated at once;
+      the state, one question and its options (all questions for clef,
+      cloudflare-clef-omni and nimble, up to 16 questions for lfm3-d1 and
+      lfm3-d1-omni), so a long state needs a larger context.
+    * `:n_batch` - Max tokens per batch. For the embedding readers above and
+      for vllm-d3, lfm3-d1 and lfm3-d1-omni it is also the micro-batch size
+      and caps the prompt that can be evaluated at once;
       defaults to `min(n_ctx, #{@default_n_batch_embeddings})` for them and to
       `LlamaCppEx.Context`'s default otherwise.
 
