@@ -2479,6 +2479,15 @@ static common_chat_templates_inputs chat_request_inputs(LlamaModel& model, const
     common_chat_templates_inputs inputs;
     inputs.use_jinja = true;
     inputs.messages = common_chat_msgs_parse_oaicompat(req.at("messages"));
+    // Media markers belong to a trusted media preprocessor, not to callers.
+    // This text-only binding has no such preprocessor.
+    for (const auto& message : inputs.messages) {
+        for (const auto& part : message.content_parts) {
+            if (part.type == "media_marker") {
+                throw std::invalid_argument("media_marker content is not supported in text-only chat");
+            }
+        }
+    }
     inputs.add_generation_prompt = req.value("add_generation_prompt", true);
     inputs.enable_thinking = req.value("enable_thinking", true);
     if (req.contains("chat_template_kwargs")) {
@@ -2518,7 +2527,7 @@ static std::vector<prompt_piece> chat_prompt_pieces(common_chat_prompt& prompt, 
     std::vector<prompt_piece> pieces;
     pieces.reserve(prompt.parts.size());
     for (auto& part : prompt.parts) {
-        pieces.push_back({std::move(part.text), part.is_input});
+        pieces.push_back({std::move(part.text), part.is_input()});
     }
     return g.originals.empty() ? pieces : restore_pieces(pieces, g.nonce, g.originals);
 }

@@ -140,9 +140,9 @@ More build variables:
   with no runtime benefit.
 - `LLAMA_RPC=1` builds the ggml RPC backend, which lets a model's layers live on
   another machine. Off by default: it is a networked surface and a protocol
-  version coupling. `LLAMA_RPC_RDMA` (default `1` on Linux) declares whether the
-  transport may use RDMA, rather than letting ggml enable it based on whether
-  the build host happens to have `libibverbs`. See `LlamaCppEx.RPC`.
+  version coupling. Linux RPC builds use RDMA by default and require the
+  development libraries for `libibverbs` and `librdmacm`. Set `LLAMA_RPC_RDMA=0`
+  for a TCP-only build without those dependencies. See `LlamaCppEx.RPC`.
 - `LLAMA_COMMIT=<sha>` overrides the pinned llama.cpp commit used when
   `vendor/llama.cpp` has to be cloned.
 

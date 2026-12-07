@@ -14,8 +14,8 @@ defmodule LlamaCppEx.RPC.Server do
 
   `endpoint` is required and there is deliberately no default. Upstream's default
   is `127.0.0.1`, which is useless here twice over: a remote client cannot reach
-  it, and **RDMA can never engage on it**, because the transport selects an HCA
-  by matching a GID against the socket's *local* address.
+  it, and **RDMA can never engage on it**. Use the fabric interface address
+  so the transport can select an RDMA device for the connection.
 
   Nothing about this endpoint is authenticated or encrypted. It is a plain TCP
   port that accepts commands to allocate memory and execute compute graphs. Bind

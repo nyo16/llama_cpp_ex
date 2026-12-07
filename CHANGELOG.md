@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.78
+
+llama.cpp bumped from `59b716523` to `8e821c729` (62 commits since v0.8.76).
+
+- **Chat**: caller text stays literal with upstream's new prompt marks. Text-only
+  chat rejects internal `media_marker` parts rather than treating caller text as media.
+- **RPC**: Linux RDMA builds now require `librdmacm` as well as `libibverbs`
+  for InfiniBand and iWARP connection setup. TCP-only builds are unchanged.
+- **Metal**: adds native F8_E4M3 operations (#33533) and BF16 key/value cache
+  support. Flash attention now handles partial KV row chunks (#33608) and sizes
+  its scratch buffer correctly for quantized KV caches (#33887).
+
 ## v0.8.76
 
 llama.cpp bumped from `8d0323c85` to `59b716523` (102 commits).

@@ -89,7 +89,7 @@ The NIF uses these key APIs (grep `llama_nif.cpp` for the full list):
   calls it directly)
 - `common_chat_templates_init`, `common_chat_templates_apply` — Jinja chat
   templates; the NIF reads `common_chat_params` (prompt *parts* with their
-  `is_input` flag, grammar, triggers, preserved tokens, stops, parser)
+  `is_input()` predicate, grammar, triggers, preserved tokens, stops, parser)
 - `common_chat_parse`, `common_chat_msg_diff::compute_diffs`,
   `common_chat_msgs_parse_oaicompat`, `common_chat_tools_parse_oaicompat`,
   `common_chat_tool_choice_parse_oaicompat`, `common_chat_templates_get_caps`,
