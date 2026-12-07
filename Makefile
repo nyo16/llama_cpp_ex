@@ -36,7 +36,7 @@ endif
 # Pinned llama.cpp commit, used when vendor/llama.cpp has to be cloned. MUST
 # match the vendor/llama.cpp submodule; bump both together, see
 # docs/release-guide.md. Override to build the NIF against another revision.
-LLAMA_COMMIT ?= 59b716523f1ba73be12a9f0f51eb4c072b7fa523
+LLAMA_COMMIT ?= 8e821c7292c94a291e9b8e8ae4b4bf0debcb0e5b
 
 # The commit actually on disk. A submodule can be bumped without LLAMA_COMMIT
 # following it, and the build has to key off what is really there.
@@ -143,15 +143,9 @@ LLAMA_CUDA_ARCH ?=
 # default: it is a networked attack surface and a protocol version coupling, and
 # neither belongs in a build nobody asked for.
 #
-# GGML_RPC_RDMA gets the same declare-don't-discover treatment as NCCL, for
-# exactly the same reason. ggml/src/ggml-rpc/CMakeLists.txt:11-22 turns it ON
-# whenever libibverbs happens to be installed on the build host, so the same
-# source produces a different artifact on a DGX than on a laptop, silently. And
-# because that file links ibverbs with target_link_libraries -- invisible to the
-# hand-assembled link line below -- libggml-rpc.a comes out carrying undefined
-# ibv_* symbols and the NIF fails to load. Same failure mode as
-# `undefined symbol: ncclAllReduce`, same fix: declare it here and pair the link
-# flag.
+# Declare RDMA rather than letting ggml discover it on the build host. The NIF
+# links static archives outside CMake, so its link line must also carry the
+# Linux transport's libibverbs and librdmacm dependencies.
 LLAMA_RPC ?= 0
 LLAMA_RPC_RDMA ?= 1
 
@@ -215,8 +209,7 @@ ifneq ($(filter 1 true yes,$(LLAMA_RPC)),)
   # properties and would compile its #ifdef GGML_USE_RPC blocks out while
   # linking against a libggml-rpc.a that is definitely there. State it.
   CXXFLAGS += -DGGML_USE_RPC
-  # RDMA is Linux-only upstream (the CMakeLists forces it off elsewhere), so
-  # asking for it on macOS would be a configure-time lie.
+  # This binding enables RDMA on Linux only; macOS RPC uses TCP.
   ifeq ($(UNAME_S),Linux)
     ifneq ($(filter 1 true yes,$(LLAMA_RPC_RDMA)),)
       CMAKE_FLAGS += -DGGML_RPC_RDMA=ON
@@ -320,12 +313,9 @@ else
   ifneq ($(shell $(CXX) -fopenmp -E - < /dev/null 2>/dev/null && echo yes),)
     LDFLAGS += -lgomp
   endif
-  # Pairs with -DGGML_RPC_RDMA=ON above. ggml-rpc's CMakeLists links ibverbs
-  # with target_link_libraries, which this hand-assembled link line never sees,
-  # so without this libggml-rpc.a's undefined ibv_* symbols surface as a NIF
-  # that will not dlopen.
+  # Static libggml-rpc.a does not propagate its CMake link dependencies.
   ifneq (,$(filter -DGGML_RPC_RDMA=ON,$(CMAKE_FLAGS)))
-    LDFLAGS += -libverbs
+    LDFLAGS += -lrdmacm -libverbs
   endif
   # ggml-cuda.a leaves the CUDA runtime, cuBLAS/cuBLASLt and the CUDA driver API
   # unresolved, but this line only ever added -lstdc++ -lm -lpthread. The .so

@@ -133,7 +133,7 @@ end
 defmodule LlamaCppEx.MixProject do
   use Mix.Project
 
-  @version "0.8.76"
+  @version "0.8.78"
   @source_url "https://github.com/nyo16/llama_cpp_ex"
 
   def project do
@@ -304,7 +304,7 @@ defmodule LlamaCppEx.MixProject do
   #                      networked surface and a protocol version coupling.
   #   LLAMA_RPC_RDMA     1 (default) to use RDMA for the RPC transport on Linux.
   #                      Declared rather than auto-detected, and paired with
-  #                      -libverbs on the link line.
+  #                      -lrdmacm and -libverbs on the link line.
   #
   # None of these need to appear in make_force_build: each is part of the
   # Makefile's build-directory key, so changing one lands in a different tree

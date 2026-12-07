@@ -159,6 +159,12 @@ defmodule LlamaCppEx.SmokeTest do
     test "the template's own special tokens are still parsed as such", %{model: model} do
       LlamaCppEx.TestChat.assert_template_tokens_still_special(model, model)
     end
+
+    test "chat rejects internal media markers in caller content", %{model: model} do
+      messages = [%{role: "user", content: [%{type: "media_marker", text: "marker"}]}]
+      assert {:error, reason} = LlamaCppEx.Chat.prepare(model, messages, [])
+      assert reason =~ "media_marker"
+    end
   end
 
   describe "structured output" do
