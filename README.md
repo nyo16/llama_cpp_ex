@@ -1046,13 +1046,37 @@ machine:
 | MTP `n_draft: 2` | **96.7 (1.42×)** | **74.5 (1.34×)** |
 | MTP `n_draft: 3` | 91.6 (1.34×) | 73.5 (1.33×) |
 
+| Qwen4-35B-A3B (MoE, hybrid SSM), UD-Q4_K_XL | GB10, built-in head | M1 Max, sidecar Q8_0 head |
+|---|---|---|
+| plain | 55.0 tok/s | 43.8 tok/s |
+| MTP `n_draft: 1` | 81.5 (1.48×, 90% accepted) | 55.8 (1.28×, 90%) |
+| MTP `n_draft: 2` | 92.4 (1.68×, 79%) | **62.7 (1.43×, 83%)** |
+| MTP `n_draft: 3` | **96.2 (1.75×, 72%)** | 62.1 (1.42×, 70%) |
+
+The Qwen4 rows use the MTP head Qwen updated on 2026-12-07 and were measured
+differently from the two tables above: three prompts, 256 greedy tokens,
+thinking off, three runs on GB10 and two on M1 Max, at llama.cpp `de96f03cd`.
+The rate is end to end, prompt evaluation included, from one model load per
+machine, so compare the ratios rather than the rates.
+
+- **A Qwen4 GGUF downloaded before 2026-12-07 carries the previous head.** On
+  M1 Max that head accepted 54% of its drafts at `n_draft: 3` (54.4 tok/s,
+  1.24×) against 70% for the updated one; at `n_draft: 1` the two are equal.
+  The updated sidecar passed as `draft_model:` overrides the built-in head, so
+  an older target does not have to be downloaded again.
+- **Built-in and sidecar heads are equivalent.** On GB10 the updated sidecar
+  (Q8_0) measured 80.7 / 89.5 / 95.3 tok/s at `n_draft` 1 / 2 / 3, within 3%
+  of the built-in head.
+
 - **DFlash 2 is the fastest drafter where one exists for the model** — 3.1× on
   GB10, against 2.0× for the same checkpoint's MTP head and 1.8× for DSpark
   (`magnitudedev/Qwen3.8-27B-DSpark-GGUF`, measured through upstream's
   `llama-server`). Its `n_draft` caps at the drafter's block size minus one (7
   for these), which is also where it measured best.
-- **MTP wants `n_draft: 2–3` on a dense model and 2 on a sparse MoE**, where
-  only ~3B parameters move per token and a wider verify reads more experts.
+- **MTP wants `n_draft: 2–3` on a dense model and 2 on Qwen3.6's sparse MoE**,
+  where only ~3B parameters move per token and a wider verify reads more
+  experts. Qwen4's updated head still accepts 70% of its drafts at 3, so 3 is
+  as fast as 2 or faster there.
 - Within 2–5% of upstream's `llama-server` with the same drafters, on GB10.
 
 These numbers postdate a rollback fix: hybrid targets used to save their whole
@@ -1078,6 +1102,7 @@ speculation on top of a model-based drafter. Those are not exposed here.
 
 - [`ggml-org/Qwen3.8-27B-GGUF`](https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF) — **sidecar layout**: the target (`Qwen3.8-27B-Q4_K_M.gguf`, ~18 GB) carries *no* head, and `mtp-Qwen3.8-27B-Q4_0.gguf` (~1.6 GB) carries nothing else. Load both and pass the head as `draft_model:`.
 - [`ggml-org/gemma-4-E4B-it-GGUF`](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF) — **sidecar layout**: the target (`gemma-4-E4B-it-Q4_K_M.gguf`) is `gemma4` with *no* nextn head; `mtp-gemma-4-E4B-it-Q8_0.gguf` is a separate `gemma4-assistant` sidecar. Same `draft_model:` API. llama.cpp requires the target as `ctx_other` for `gemma4-assistant`; `MTP.init/2` always passes it (Qwen's constructor ignores it).
+- [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) — the head is **built into every quant** (files uploaded since 2026-12-07 carry Qwen's updated head), and `MTP/mtp-Qwen4-35B-A3B-*.gguf` are the same head as sidecars. The quants are split GGUFs: pass the first shard. [`ggml-org/Qwen4-35B-A3B-GGUF`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) ships `mtp-Qwen4-35B-A3B-*.gguf` sidecars as well.
 - [`ggml-org/Qwen3.6-35B-A3B-MTP-GGUF`](https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-MTP-GGUF) (recommended: `Q4_K_M`, ~21 GB)
 - [`ggml-org/Qwen3.6-27B-MTP-GGUF`](https://huggingface.co/ggml-org/Qwen3.6-27B-MTP-GGUF)
 - [`unsloth/Qwen3.6-35B-A3B-MTP-GGUF`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)

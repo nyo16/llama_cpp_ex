@@ -520,6 +520,28 @@ At `59b716523`, RPC moves to protocol 11.0.0: `SUPPORTS_OP` (#32532)
 lets the client query a worker's capabilities. A 10.x worker is incompatible.
 The server start function still returns `void`.
 
+Re-checked at `de96f03cd`, covering the 60 commits from `8e821c729`, as a
+source diff: #1, #2 and #3 are as above. `ggml-cpu/CMakeLists.txt` and
+`ggml/include` were not touched, so the RPC protocol stays 11.0.0 with
+`GGML_OP_COUNT` 101. The `ggml-rpc.cpp` diff is #34054 only (the client drops
+its cached graph uids when it frees a buffer, as the server already did);
+`ggml_backend_rpc_start_server` still returns `void`. The `ggml-cuda.cu` diff
+is the `GGML_CUDA_REGISTER_HOST` default (#33612: on for Windows CUDA, still
+off elsewhere) and a stricter `CUMSUM` `supports_op` (#33576), neither near
+`ggml_backend_cuda_comm_init`. Not re-measured: no Spark for this bump. No
+decision code changed (`server-decision.{h,cpp}` untouched; the
+`server-context.cpp` commit is #33777, slot prompt clearing), so the port
+stays "Ported at" `59b716523`.
+
+`llama_detokenize` returns `INT32_MIN` when the required size does not fit
+`int32_t` (#33802). The signature is unchanged and `-INT32_MIN` is not a
+size, so the `detokenize` NIF checks for it before sizing its buffer.
+`tokenizer_st_partition`, `cache_special_tokens` and the BOS/EOS/SEP rules
+are untouched, so `input_tokenize.cpp` needs nothing. #33933 makes the
+server find media markers by searching the rendered prompt instead of
+reading `is_media()` parts; `common/chat.{h,cpp}` are unchanged and the NIF
+still refuses `media_marker` parts, so text-only chat is unaffected.
+
 | # | Upstream defect | Our workaround | Still needed? |
 |---|---|---|---|
 | 1 | `GGML_NATIVE=ON` makes ggml's `-mcpu=native` probe resolve to **base ARMv8-A** on Cortex-X925/A725 with GCC 13.3 — silently, with a soft CMake warning and exit 0. Costs every `sdot`/`smmla`/SVE kernel. | `LLAMA_CPU_ARM_ARCH` + `LLAMA_CUDA_ARCH` in the `Makefile`, which must be set together. See [DGX Spark](dgx-spark.md) and [Cross-Platform Builds](cross-platform-builds.md). | `scripts/spark/verify-build-flags.sh` on an aarch64 host. If a default build (no `LLAMA_CPU_ARM_ARCH`) now reports non-zero `sdot`/`smmla`, upstream fixed the probe. |
