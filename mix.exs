@@ -233,6 +233,14 @@ defmodule LlamaCppEx.MixProject do
   defp docs do
     [
       main: "readme",
+      # Hidden modules the changelog names on purpose; they have no page to link.
+      skip_code_autolink_to: [
+        "LlamaCppEx.NIF",
+        "LlamaCppEx.NIF.model_n_layer_nextn/1",
+        "LlamaCppEx.Server.PromptCache",
+        "LlamaCppEx.Server.Request",
+        "LlamaCppEx.Generator"
+      ],
       extras: [
         "README.md",
         "CHANGELOG.md",

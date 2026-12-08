@@ -3107,7 +3107,7 @@ facade's streams emit errors instead of truncating silently.
   its tuple for the whole request — ~2.6 MB of garbage at `n_parallel: 8` with 8k
   prompts.
 - **Model swaps no longer trigger a global GC.** The `Server` model handle moved
-  from `:persistent_term` to a `Registry`. `:persistent_term.put/1` and `erase/1`
+  from `:persistent_term` to a `Registry`. `:persistent_term.put/2` and `erase/1`
   each force every process in the VM to scan its heap, and `ModelManager`'s
   load/unload path did exactly that per swap. The `Registry` entry is also removed
   automatically when the server dies, closing the leak `:persistent_term` had on
