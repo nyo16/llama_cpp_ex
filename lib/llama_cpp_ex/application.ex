@@ -8,7 +8,7 @@ defmodule LlamaCppEx.Application do
   mailbox (see `LlamaCppEx.Server.get_model/1`).
 
   This replaced a `:persistent_term` entry written on every server start and
-  erased on every stop. `:persistent_term.put/1` and `erase/1` each trigger a
+  erased on every stop. `:persistent_term.put/2` and `erase/1` each trigger a
   **global** garbage collection — every process in the VM scans its heap — and
   `LlamaCppEx.ModelManager`'s load/unload path does exactly that per model swap,
   so a swap under load cost system-wide latency. A `Registry` entry is an ETS
