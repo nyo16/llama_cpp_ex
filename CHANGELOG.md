@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.8.79
+
+llama.cpp bumped from `8e821c729` to `de96f03cd` (60 commits).
+
+- **Tokenizer**: upstream's `llama_detokenize` reports an output too large for
+  `int32_t` instead of overflowing its length (#33802). `Tokenizer.decode/2`
+  returns an error for it.
+- **Chat templates**: Jinja prints floats in `{{ x }}` as Python's `str()`
+  does (#33820), and `==` / `!=` now compare values of the remaining type
+  pairs instead of always answering false (#33884). A template that prints a
+  float or compares such values can render differently.
+- **Tools**: the qwen3-coder parser accepts an empty string parameter
+  (#33772). A JSON schema keeps its `properties` when `oneOf` or `anyOf`
+  sits at the same level (#33927).
+- **RPC**: the protocol stays 11.0.0. The client no longer aborts with
+  "Remote RPC server crashed or returned malformed response" after a buffer
+  is freed between two decodes of a cached graph (#34054), nor after a
+  zero-size tensor read (#33709).
+- **Metal**: a direct `MUL_MAT` path for F16/BF16 weights (#33917), the
+  sparse flash-attention path and `kv_rows` for an F8_E4M3 KV cache (#33990,
+  #34025), and no F16 scratch buffer where flash attention does not need one
+  (#33915, #33978).
+- **Scheduler**: an in-place op is placed on a backend that can write its
+  tensor (#33716), and the graph allocator reuses view parents in place
+  again (#34030).
+- **Models**: untied `lm_head` for command-r and cohere2 (#33896); GroveMoE
+  adjugate expert routing fixed (#33071).
+- **MTP**: Qwen4-35B-A3B's MTP head, including the one Qwen updated on
+  2026-12-07, runs built into the GGUF or as a sidecar passed as
+  `draft_model:`. The README has figures for a DGX Spark and an M1 Max.
+
 ## v0.8.78
 
 llama.cpp bumped from `59b716523` to `8e821c729` (62 commits since v0.8.76).

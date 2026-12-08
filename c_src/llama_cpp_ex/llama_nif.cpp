@@ -1198,6 +1198,10 @@ std::string detokenize(
 
     // First call to get required buffer size
     int n = llama_detokenize(vocab, tokens.data(), tokens.size(), nullptr, 0, false, false);
+    // INT32_MIN: the required size does not fit int32_t, so it has no negation.
+    if (n == INT32_MIN) {
+        throw std::runtime_error("detokenization failed: output too large");
+    }
 
     std::vector<char> buf(std::abs(n));
     n = llama_detokenize(vocab, tokens.data(), tokens.size(), buf.data(), buf.size(), false, false);
