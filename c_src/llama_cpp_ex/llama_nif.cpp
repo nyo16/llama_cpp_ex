@@ -116,12 +116,18 @@ struct NifCall {
 [[maybe_unused]] void free_live_resources_at_exit() {
     if (g_exiting.exchange(true)) return; // registered more than once
 
+    // Wait for every running NIF call (including Server's dirty-CPU decode
+    // threads) to exit ggml/llama.cpp BEFORE C++ static destructors tear down
+    // the backend registry. Applies on all platforms — on Linux CPU, halting
+    // while a Server tick is mid-decode otherwise segfaults (exit 139) when
+    // static destructors free backend state under the worker thread.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (g_in_flight.load() > 0) {
         if (std::chrono::steady_clock::now() >= deadline) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
+#ifdef __APPLE__
     auto& live = live_resources();
     std::lock_guard<std::recursive_mutex> lock(live.mutex);
     // Speculative sessions own draft contexts of their own. A context created
@@ -132,25 +138,20 @@ struct NifCall {
     }
     for (auto* c : live.contexts) c->release();
     for (auto* m : live.models) m->release();
+#endif
 }
 
-// Registers the hook after an allocation that may have constructed new ggml
-// statics (see above). Each call site passes its own flag, so it is registered
-// at most once per kind of allocation; the hook ignores repeat runs.
+// Registers the exit hook after an allocation that may have constructed new
+// ggml statics (see above). Each call site passes its own flag, so it is
+// registered at most once per kind of allocation; the hook ignores repeat runs.
 //
-// Once per kind is not enough on its own: the Metal buffer types are
-// function-local statics built the first time a device's buffer type is asked
-// for, and ~llama_context logs their names. A first model loaded on the CPU
-// only (devices: ["CPU"]) never builds them, so a later Metal context would
-// build them after the hook, and exit would destroy them before it. Asking
-// every Metal device for its buffer types first puts them ahead of the hook.
-// RPC devices are skipped because asking them goes over the network.
-//
-// Only on Apple: the assert is in the Metal backend, and other platforms exit
-// cleanly without freeing anything.
+// On Apple, also forces every Metal device's buffer types to initialize before
+// the hook is registered so atexit runs in reverse order (ahead of their
+// static destructors). On non-Apple platforms the hook still drains in-flight
+// NIFs before C++ static destructors run.
 void arm_exit_hook(std::once_flag& once) {
-#ifdef __APPLE__
     std::call_once(once, [] {
+#ifdef __APPLE__
         for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             if (std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0) {
@@ -158,11 +159,9 @@ void arm_exit_hook(std::once_flag& once) {
                 ggml_backend_dev_host_buffer_type(dev);
             }
         }
+#endif
         std::atexit(free_live_resources_at_exit);
     });
-#else
-    (void)once;
-#endif
 }
 
 } // namespace
@@ -494,6 +493,10 @@ fine::Ok<> request_cancel(ErlNifEnv* env, fine::ResourcePtr<CancelFlag> flag) {
 }
 LLAMA_NIF(request_cancel, 0);
 
+static bool exit_abort_cb(void* /*data*/) {
+    return g_exiting.load(std::memory_order_relaxed);
+}
+
 static bool cancel_abort_cb(void* data) {
     return static_cast<CancelFlag*>(data)->cancelled.load(std::memory_order_relaxed) ||
            g_exiting.load(std::memory_order_relaxed);
@@ -501,7 +504,8 @@ static bool cancel_abort_cb(void* data) {
 
 // Installs the flag as the context's abort callback for the duration of a
 // generation loop, so a cancel interrupts even a long prefill decode
-// (llama_process returns 2). Cleared on scope exit.
+// (llama_process returns 2). Restores the default VM-exit abort callback on
+// scope exit.
 struct AbortCallbackScope {
     llama_context* ctx;
 
@@ -509,7 +513,7 @@ struct AbortCallbackScope {
         llama_set_abort_callback(ctx, cancel_abort_cb, flag);
     }
     ~AbortCallbackScope() {
-        llama_set_abort_callback(ctx, nullptr, nullptr);
+        llama_set_abort_callback(ctx, exit_abort_cb, nullptr);
     }
 };
 
@@ -1371,6 +1375,9 @@ context_create(
     if (!ctx) {
         return fine::Error(std::string("failed to create context"));
     }
+
+    // Abort in-flight decodes immediately if the VM starts halting.
+    llama_set_abort_callback(ctx, exit_abort_cb, nullptr);
 
     fine::ResourcePtr<LlamaContext> res;
     if (ctx_other) {
