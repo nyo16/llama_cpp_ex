@@ -16,8 +16,9 @@
 #include <llama.h>
 
 #include <array>
+#include <functional>
+#include <set>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace llama_cpp_ex {
@@ -58,8 +59,15 @@ public:
 
     const std::vector<token> & all() const { return tokens; }
 
+    // First-byte index into `tokens` (longest-first order) and max length for
+    // single-pass clash scanning in tokenize_pieces().
+    const std::array<std::vector<size_t>, 256> & by_first() const { return by_first_; }
+    size_t max_len() const { return max_len_; }
+
 private:
-    std::vector<token> tokens;
+    std::vector<token>                   tokens;
+    std::array<std::vector<size_t>, 256> by_first_;
+    size_t                               max_len_ = 0;
 };
 
 // Tokenizes the concatenation of `pieces`. With no special-token text in an
@@ -94,8 +102,10 @@ public:
 private:
     std::vector<std::string>             texts;    // guarded token texts, longest first
     std::array<std::vector<size_t>, 256> by_first; // indexes into texts, by first byte
-    std::unordered_set<std::string>      prefixes; // proper prefixes of texts
-    std::unordered_set<std::string>      suffixes; // proper suffixes of texts
+    std::set<std::string, std::less<>>   prefixes; // proper prefixes of texts
+    std::set<std::string, std::less<>>   suffixes; // proper suffixes of texts
+    std::array<bool, 256>                suffix_starts{}; // bytes that can start a proper suffix
+    std::array<bool, 256>                prefix_ends{};   // bytes that can end a proper prefix
     size_t                               max_len = 0;
 };
 

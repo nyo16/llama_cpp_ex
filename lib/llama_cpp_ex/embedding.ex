@@ -10,12 +10,62 @@ defmodule LlamaCppEx.Embedding do
   @default_max_batch_sequences 64
 
   @doc """
-  Computes an embedding for a single text.
+  Creates a reusable embedding context for `model`.
+
+  Pass the returned `%LlamaCppEx.Context{}` to `embed/3` or `embed_batch/3`
+  across repeated calls to avoid re-allocating GPU/CPU buffers and KV/compute
+  scratchpad memory on every request.
 
   ## Options
 
-    * `:n_ctx` - Context size. Defaults to `2048`.
-    * `:pooling_type` - Pooling type. Defaults to `:unspecified` (model's default).
+    * `:n_ctx` - Token budget per batch. Defaults to `2048`. Rounded up to a
+      multiple of `:n_seq_max` so pooled graphs satisfy llama.cpp's batch
+      alignment invariant.
+    * `:n_seq_max` / `:max_batch_sequences` - Max texts packed into a single
+      batch decode. Defaults to `64`.
+    * `:pooling_type` - Pooling type (`:unspecified`, `:none`, `:mean`, `:cls`,
+      `:last`, `:rank`). Defaults to `:unspecified`.
+    * Any `LlamaCppEx.Context.tuning_option_keys/0` option.
+
+  """
+  @spec create_context(Model.t(), keyword()) :: {:ok, Context.t()} | {:error, String.t()}
+  def create_context(%Model{} = model, opts \\ []) do
+    n_ctx_req = Keyword.get(opts, :n_ctx, 2048)
+    pooling_type = Keyword.get(opts, :pooling_type, :unspecified)
+
+    n_seq_max =
+      opts
+      |> Keyword.get(
+        :n_seq_max,
+        Keyword.get(opts, :max_batch_sequences, @default_max_batch_sequences)
+      )
+      |> max(1)
+
+    n_ctx = div(n_ctx_req + n_seq_max - 1, n_seq_max) * n_seq_max
+    tuning_opts = Keyword.take(opts, Context.tuning_option_keys())
+
+    Context.create(
+      model,
+      [
+        n_ctx: n_ctx,
+        n_batch: n_ctx,
+        embeddings: true,
+        pooling_type: pooling_type,
+        n_seq_max: n_seq_max
+      ] ++ tuning_opts
+    )
+  end
+
+  @doc """
+  Computes an embedding for a single text.
+
+  Accepts either a `%LlamaCppEx.Model{}` (creates a one-shot context) or a
+  reusable `%LlamaCppEx.Context{}` created via `create_context/2`.
+
+  ## Options
+
+    * `:n_ctx` - Context size (model path only). Defaults to `2048`.
+    * `:pooling_type` - Pooling type (model path only). Defaults to `:unspecified`.
       Values: `:unspecified`, `:none`, `:mean`, `:cls`, `:last`.
     * `:normalize` - Normalization mode. `2` = L2 (default), `0` = max-abs, `-1` = none.
     * `:format` - `:list` (default) returns a list of floats; `:binary`
@@ -23,52 +73,103 @@ defmodule LlamaCppEx.Embedding do
       zero-copy and directly loadable via `Nx.from_binary(bin, :f32)`.
 
   """
-  @spec embed(Model.t(), String.t(), keyword()) ::
+  @spec embed(Model.t() | Context.t(), String.t(), keyword()) ::
           {:ok, t() | binary()} | {:error, String.t()}
-  def embed(%Model{} = model, text, opts \\ []) when is_binary(text) do
+  def embed(model_or_ctx, text, opts \\ [])
+
+  def embed(%Context{} = ctx, text, opts) when is_binary(text) do
+    normalize = Keyword.get(opts, :normalize, 2)
+    format = Keyword.get(opts, :format, :list)
+
+    with {:ok, tokens} <- Tokenizer.encode(ctx.model, text),
+         :ok <- embed_decode(ctx, tokens, 0) do
+      get_embeddings(ctx, 0, normalize, format)
+    end
+  end
+
+  def embed(%Model{} = model, text, opts) when is_binary(text) do
     n_ctx = Keyword.get(opts, :n_ctx, 2048)
     pooling_type = Keyword.get(opts, :pooling_type, :unspecified)
     normalize = Keyword.get(opts, :normalize, 2)
     format = Keyword.get(opts, :format, :list)
 
-    {:ok, tokens} = Tokenizer.encode(model, text)
-    ctx_size = max(n_ctx, length(tokens) + 8)
+    with {:ok, tokens} <- Tokenizer.encode(model, text) do
+      ctx_size = max(n_ctx, length(tokens) + 8)
 
-    with {:ok, ctx} <-
-           Context.create(model,
-             n_ctx: ctx_size,
-             embeddings: true,
-             pooling_type: pooling_type
-           ),
-         :ok <- embed_decode(ctx, tokens, 0) do
-      get_embeddings(ctx, 0, normalize, format)
+      with {:ok, ctx} <-
+             Context.create(model,
+               n_ctx: ctx_size,
+               embeddings: true,
+               pooling_type: pooling_type
+             ),
+           :ok <- embed_decode(ctx, tokens, 0) do
+        get_embeddings(ctx, 0, normalize, format)
+      end
     end
   end
 
   @doc """
   Computes embeddings for multiple texts.
 
+  Accepts either a `%LlamaCppEx.Model{}` (allocates one batched context for the
+  call) or a reusable `%LlamaCppEx.Context{}` from `create_context/2` (avoids
+  context allocation across repeated batches).
+
   Packs multiple texts into a single context as distinct sequences and decodes
-  them in batches, rather than allocating a fresh context (and KV cache) per
-  text. Accepts the same options as `embed/3`, plus:
+  them in batches. Accepts the same options as `embed/3`, plus:
 
     * `:max_batch_sequences` - Max texts per decode batch. Defaults to `64`.
 
   Pooled embeddings only. When `:pooling_type` is `:none` (no per-sequence pooled
-  vector exists), falls back to one context per text.
+  vector exists), falls back to one decode per text.
   """
-  @spec embed_batch(Model.t(), [String.t()], keyword()) :: {:ok, [t()]} | {:error, String.t()}
-  def embed_batch(%Model{} = model, texts, opts \\ []) when is_list(texts) do
+  @spec embed_batch(Model.t() | Context.t(), [String.t()], keyword()) ::
+          {:ok, [t() | binary()]} | {:error, String.t()}
+  def embed_batch(model_or_ctx, texts, opts \\ [])
+
+  def embed_batch(_model_or_ctx, [], _opts), do: {:ok, []}
+
+  def embed_batch(%Context{} = ctx, texts, opts) when is_list(texts) do
     pooling_type = Keyword.get(opts, :pooling_type, :unspecified)
 
-    cond do
-      texts == [] -> {:ok, []}
-      pooling_type == :none -> embed_batch_sequential(model, texts, opts)
-      true -> embed_batch_pooled(model, texts, opts)
+    if pooling_type == :none do
+      map_while_ok(texts, &embed(ctx, &1, opts))
+    else
+      embed_batch_with_context(ctx, texts, opts)
+    end
+  end
+
+  def embed_batch(%Model{} = model, texts, opts) when is_list(texts) do
+    pooling_type = Keyword.get(opts, :pooling_type, :unspecified)
+
+    if pooling_type == :none do
+      embed_batch_sequential(model, texts, opts)
+    else
+      embed_batch_pooled(model, texts, opts)
     end
   end
 
   # --- Batched (single context, multiple sequences) ---
+
+  defp embed_batch_with_context(%Context{} = ctx, texts, opts) do
+    normalize = Keyword.get(opts, :normalize, 2)
+    format = Keyword.get(opts, :format, :list)
+    budget = Context.n_ctx(ctx)
+
+    max_seqs =
+      min(Keyword.get(opts, :max_batch_sequences, Context.n_seq_max(ctx)), Context.n_seq_max(ctx))
+
+    with {:ok, tokenized} <- tokenize_texts(ctx.model, texts) do
+      longest = tokenized |> Enum.map(&length/1) |> Enum.max()
+
+      if longest > budget do
+        {:error, "input has #{longest} tokens, exceeding embedding context n_ctx=#{budget}"}
+      else
+        groups = group_by_budget(tokenized, budget, max_seqs)
+        decode_groups(ctx, groups, normalize, format)
+      end
+    end
+  end
 
   defp embed_batch_pooled(model, texts, opts) do
     n_ctx = Keyword.get(opts, :n_ctx, 2048)
@@ -79,7 +180,7 @@ defmodule LlamaCppEx.Embedding do
 
     # texts is non-empty here (embed_batch handles the [] case), so tokenized
     # and groups are non-empty and Enum.max/1 is safe.
-    with {:ok, tokenized} <- map_while_ok(texts, &Tokenizer.encode(model, &1)) do
+    with {:ok, tokenized} <- tokenize_texts(model, texts) do
       longest = tokenized |> Enum.map(&length/1) |> Enum.max()
       budget = max(n_ctx, longest + 8)
       groups = group_by_budget(tokenized, budget, max_seqs)
@@ -107,24 +208,47 @@ defmodule LlamaCppEx.Embedding do
     end
   end
 
+  # Parallelize tokenization across BEAM schedulers for multi-text batches;
+  # the underlying model vocab is read-only and thread-safe.
+  defp tokenize_texts(model, texts) do
+    if length(texts) >= 4 do
+      texts
+      |> Task.async_stream(&Tokenizer.encode(model, &1),
+        ordered: true,
+        max_concurrency: System.schedulers_online()
+      )
+      |> Enum.reduce_while({:ok, []}, fn
+        {:ok, {:ok, tokens}}, {:ok, acc} -> {:cont, {:ok, [tokens | acc]}}
+        {:ok, {:error, _} = err}, _acc -> {:halt, err}
+        {:exit, reason}, _acc -> {:halt, {:error, "tokenization failed: #{inspect(reason)}"}}
+      end)
+      |> case do
+        {:ok, acc} -> {:ok, Enum.reverse(acc)}
+        {:error, _} = err -> err
+      end
+    else
+      map_while_ok(texts, &Tokenizer.encode(model, &1))
+    end
+  end
+
   # Greedy bin-packing: each group's total tokens stays within `budget` and its
   # size within `max_seqs`. A single text longer than the budget gets its own
   # group (the context is sized to fit the longest text).
   defp group_by_budget(tokenized, budget, max_seqs) do
-    {groups, current, _sum} =
-      Enum.reduce(tokenized, {[], [], 0}, fn tokens, {groups, current, sum} ->
+    {groups, current, _count, _sum} =
+      Enum.reduce(tokenized, {[], [], 0, 0}, fn tokens, {groups, current, count, sum} ->
         len = length(tokens)
         new_sum = sum + len
 
         cond do
-          current == [] ->
-            {groups, [tokens], len}
+          count == 0 ->
+            {groups, [tokens], 1, len}
 
-          length(current) >= max_seqs or new_sum > budget ->
-            {[Enum.reverse(current) | groups], [tokens], len}
+          count >= max_seqs or new_sum > budget ->
+            {[Enum.reverse(current) | groups], [tokens], 1, len}
 
           true ->
-            {groups, [tokens | current], new_sum}
+            {groups, [tokens | current], count + 1, new_sum}
         end
       end)
 

@@ -23,8 +23,9 @@ defmodule LlamaCppEx.Server.Strategy.Batch do
       is exactly the current `n_entries`.
     * Prompt length comes from the cached `slot.n_prompt_tokens` rather than
       `length(slot.prompt_tokens)`.
-    * Prefill chunks are sliced from `slot.prompt_tokens_tuple` (O(1) random
-      access) rather than `Enum.slice/3` on a list (O(prefill_pos)).
+    * Prefill chunks are consumed sequentially from `slot.prefill_remaining`
+      (a zero-copy tail pointer into `slot.prompt_tokens`), avoiding any
+      `List.to_tuple/1` copy on the Server process.
 
   All helpers take and return the 4-tuple `{entries, n_entries, slots, budget}`.
   """
@@ -88,26 +89,72 @@ defmodule LlamaCppEx.Server.Strategy.Batch do
         chunk_len = min(budget, min(chunk_size, remaining))
         is_last_chunk = slot.prefill_pos + chunk_len >= slot.n_prompt_tokens
 
-        tuple = slot.prompt_tokens_tuple
-
-        # Build this chunk's entries in O(chunk_len): elem/2 is O(1) on a tuple,
-        # and n_entries gives each entry's final batch index without length/1.
-        {entries, n_entries, last_batch_idx} =
-          Enum.reduce(0..(chunk_len - 1)//1, {entries, n_entries, -1}, fn i,
-                                                                          {entries, n_entries,
-                                                                           _last} ->
-            pos = slot.prefill_pos + i
-            token = elem(tuple, pos)
-            logits = is_last_chunk and i == chunk_len - 1
-            entry = {token, pos, seq_id, logits}
-            {[entry | entries], n_entries + 1, n_entries}
-          end)
+        # Consume `chunk_len` tokens sequentially from `slot.prefill_remaining`
+        # in O(chunk_len) with zero tuple/range allocations.
+        {rest_tokens, entries, n_entries, last_batch_idx} =
+          take_prefill_chunk(
+            slot.prefill_remaining,
+            chunk_len,
+            slot.prefill_pos,
+            seq_id,
+            is_last_chunk,
+            entries,
+            n_entries,
+            -1
+          )
 
         batch_idx = if is_last_chunk, do: last_batch_idx, else: -1
-        slot = %{slot | batch_idx: batch_idx, prefill_pos: slot.prefill_pos + chunk_len}
+
+        slot = %{
+          slot
+          | batch_idx: batch_idx,
+            prefill_pos: slot.prefill_pos + chunk_len,
+            prefill_remaining: rest_tokens
+        }
 
         slots = Map.put(slots, seq_id, slot)
         {entries, n_entries, slots, budget - chunk_len}
     end)
+  end
+
+  defp take_prefill_chunk(rem, 0, _pos, _seq_id, _is_last, entries, n_entries, last_idx),
+    do: {rem, entries, n_entries, last_idx}
+
+  defp take_prefill_chunk(
+         [token | rest],
+         1,
+         pos,
+         seq_id,
+         is_last_chunk,
+         entries,
+         n_entries,
+         _last_idx
+       ) do
+    entry = {token, pos, seq_id, is_last_chunk}
+    {rest, [entry | entries], n_entries + 1, n_entries}
+  end
+
+  defp take_prefill_chunk(
+         [token | rest],
+         left,
+         pos,
+         seq_id,
+         is_last_chunk,
+         entries,
+         n_entries,
+         _last_idx
+       ) do
+    entry = {token, pos, seq_id, false}
+
+    take_prefill_chunk(
+      rest,
+      left - 1,
+      pos + 1,
+      seq_id,
+      is_last_chunk,
+      [entry | entries],
+      n_entries + 1,
+      n_entries
+    )
   end
 end

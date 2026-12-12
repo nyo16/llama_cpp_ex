@@ -397,10 +397,18 @@ defmodule LlamaCppEx do
   end
 
   # Creates a context sized to fit prompt + generation, plus its sampler.
+  # Capping n_outputs_max to 1 avoids allocating logits for the entire batch
+  # (e.g. 2048 × 150k × 4B ≈ 1.2 GB) when stateless generation only ever reads
+  # one logit row at a time.
   defp create_gen_resources(model, tokens, cfg) do
     ctx_size = max(cfg.n_ctx, length(tokens) + cfg.max_tokens)
 
-    with {:ok, ctx} <- Context.create(model, Keyword.put(cfg.ctx_opts, :n_ctx, ctx_size)),
+    ctx_opts =
+      cfg.ctx_opts
+      |> Keyword.put_new(:n_batch, min(ctx_size, 2048))
+      |> Keyword.merge(n_ctx: ctx_size, n_outputs_max: 1, n_outputs_max_per_seq: 1)
+
+    with {:ok, ctx} <- Context.create(model, ctx_opts),
          {:ok, sampler} <- Sampler.create(model, cfg.sampler_opts) do
       {:ok, ctx, sampler}
     end
@@ -909,15 +917,15 @@ defmodule LlamaCppEx do
   # what the partial parse adds. Reaching a stop string ends the reply; the
   # generation behind it is still running, hence `aborted?`.
   defp session_token_chunks(state, id) do
-    case Chat.append(state.session, [id]) do
-      :ok ->
-        case Chat.parse(state.session, false) do
-          {:ok, diffs, nil} -> {Enum.map(diffs, &diff_chunk(state, &1)), state}
-          {:error, reason} -> halt_with_error(state, reason)
-        end
+    case Chat.push_and_parse(state.session, [id]) do
+      {:ok, diffs} ->
+        {Enum.map(diffs, &diff_chunk(state, &1)), state}
 
       :stop ->
         finish_chunks(%{state | aborted?: true}, "stop")
+
+      {:error, reason} ->
+        halt_with_error(state, reason)
     end
   end
 
@@ -1087,9 +1095,10 @@ defmodule LlamaCppEx do
 
   See `LlamaCppEx.Embedding.embed/3` for options.
   """
-  @spec embed(Model.t(), String.t(), keyword()) :: {:ok, Embedding.t()} | {:error, String.t()}
-  def embed(%Model{} = model, text, opts \\ []) do
-    Embedding.embed(model, text, opts)
+  @spec embed(Model.t() | Context.t(), String.t(), keyword()) ::
+          {:ok, Embedding.t() | binary()} | {:error, String.t()}
+  def embed(model_or_ctx, text, opts \\ []) do
+    Embedding.embed(model_or_ctx, text, opts)
   end
 
   @doc """
@@ -1097,10 +1106,10 @@ defmodule LlamaCppEx do
 
   See `LlamaCppEx.Embedding.embed_batch/3` for options.
   """
-  @spec embed_batch(Model.t(), [String.t()], keyword()) ::
-          {:ok, [Embedding.t()]} | {:error, String.t()}
-  def embed_batch(%Model{} = model, texts, opts \\ []) do
-    Embedding.embed_batch(model, texts, opts)
+  @spec embed_batch(Model.t() | Context.t(), [String.t()], keyword()) ::
+          {:ok, [Embedding.t() | binary()]} | {:error, String.t()}
+  def embed_batch(model_or_ctx, texts, opts \\ []) do
+    Embedding.embed_batch(model_or_ctx, texts, opts)
   end
 
   @doc """

@@ -8,6 +8,7 @@
 #include "input_tokenize.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -297,16 +298,122 @@ public:
 // accept/2 reads freed heap. `model` is null for samplers built without a
 // vocab-dependent stage, which is why it is a plain ResourcePtr and not a
 // constructor requirement.
+//
+// `grammar` is held alongside `sampler` rather than placed first inside the
+// chain so `sample()` can use upstream's grammar-based rejection sampling:
+// sample from `sampler` first and validate only the 1 selected token against
+// `grammar` in O(1), falling back to a full-vocab grammar mask only when that
+// token is rejected (~1-5% of tokens).
 class LlamaSampler {
 public:
-    llama_sampler* sampler;
+    llama_sampler* sampler = nullptr;
+    llama_sampler* grammar = nullptr;
     fine::ResourcePtr<LlamaModel> model;
+    bool pure_greedy = false;
+    float temp = 0.0f;
+    uint32_t seed = 0;
+    std::vector<llama_token_data> cur;
 
     explicit LlamaSampler(llama_sampler* s) : sampler(s) {}
-    LlamaSampler(llama_sampler* s, fine::ResourcePtr<LlamaModel> m)
-        : sampler(s), model(std::move(m)) {}
+    LlamaSampler(llama_sampler* s, llama_sampler* g, fine::ResourcePtr<LlamaModel> m,
+                 bool greedy, float t, uint32_t sd)
+        : sampler(s), grammar(g), model(std::move(m)),
+          pure_greedy(greedy), temp(t), seed(sd) {}
     ~LlamaSampler() {
+        if (grammar) llama_sampler_free(grammar);
         if (sampler) llama_sampler_free(sampler);
+    }
+
+    void accept(llama_token token) {
+        if (grammar) llama_sampler_accept(grammar, token);
+        if (sampler) llama_sampler_accept(sampler, token);
+    }
+
+    void reset() {
+        if (grammar) llama_sampler_reset(grammar);
+        if (sampler) llama_sampler_reset(sampler);
+    }
+
+    llama_token sample(llama_context* ctx, int32_t idx) {
+        const llama_token backend_tok = llama_get_sampled_token_ith(ctx, idx);
+        if (backend_tok != LLAMA_TOKEN_NULL) {
+            accept(backend_tok);
+            return backend_tok;
+        }
+
+        if (pure_greedy) {
+            const float* logits = llama_get_logits_ith(ctx, idx);
+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            llama_token best_id = 0;
+            float best_val = logits[0];
+            for (int32_t i = 1; i < n_vocab; ++i) {
+                if (logits[i] > best_val) {
+                    best_val = logits[i];
+                    best_id = i;
+                }
+            }
+            if (!grammar) {
+                return best_id;
+            }
+            llama_token_data single{best_id, 1.0f, 0.0f};
+            llama_token_data_array single_arr{&single, 1, -1, false};
+            llama_sampler_apply(grammar, &single_arr);
+            if (single.logit != -INFINITY) {
+                llama_sampler_accept(grammar, best_id);
+                return best_id;
+            }
+            // Rare fallback: greedy token violated the grammar; mask full vocab.
+            cur.resize(static_cast<size_t>(n_vocab));
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                cur[i] = llama_token_data{i, logits[i], 0.0f};
+            }
+            llama_token_data_array cur_p{cur.data(), cur.size(), -1, false};
+            llama_sampler_apply(grammar, &cur_p);
+            size_t best_idx = 0;
+            float masked_best = cur_p.data[0].logit;
+            for (size_t i = 1; i < cur_p.size; ++i) {
+                if (cur_p.data[i].logit > masked_best) {
+                    masked_best = cur_p.data[i].logit;
+                    best_idx = i;
+                }
+            }
+            best_id = cur_p.data[best_idx].id;
+            llama_sampler_accept(grammar, best_id);
+            return best_id;
+        }
+
+        if (!grammar) {
+            return llama_sampler_sample(sampler, ctx, idx);
+        }
+
+        const float* logits = llama_get_logits_ith(ctx, idx);
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        cur.resize(static_cast<size_t>(n_vocab));
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            cur[i] = llama_token_data{i, logits[i], 0.0f};
+        }
+        llama_token_data_array cur_p{cur.data(), cur.size(), -1, false};
+        llama_sampler_apply(sampler, &cur_p);
+        llama_token id = cur_p.data[cur_p.selected].id;
+
+        // O(1) grammar check on the single sampled token.
+        llama_token_data single{id, 1.0f, 0.0f};
+        llama_token_data_array single_arr{&single, 1, -1, false};
+        llama_sampler_apply(grammar, &single_arr);
+        if (single.logit == -INFINITY) {
+            // Rejected: apply full-vocab grammar mask first, then resample.
+            cur.resize(static_cast<size_t>(n_vocab));
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                cur[i] = llama_token_data{i, logits[i], 0.0f};
+            }
+            cur_p = llama_token_data_array{cur.data(), cur.size(), -1, false};
+            llama_sampler_apply(grammar, &cur_p);
+            llama_sampler_apply(sampler, &cur_p);
+            id = cur_p.data[cur_p.selected].id;
+        }
+
+        accept(id);
+        return id;
     }
 
     LlamaSampler(const LlamaSampler&) = delete;
@@ -326,6 +433,7 @@ public:
     common_chat_input input;                // the reply so far
     common_chat_msg msg;                    // its last successful parse
     std::vector<std::string> tool_call_ids; // ids handed out, by tool call index
+    size_t last_parsed_len = 0;             // avoids redundant partial parses mid-UTF-8
     bool stopped = false;
 
     explicit LlamaChatSession(fine::ResourcePtr<LlamaModel> m) : model(std::move(m)) {
@@ -336,25 +444,37 @@ public:
     LlamaChatSession& operator=(const LlamaChatSession&) = delete;
 };
 
-// RAII wrapper for common_speculative* (MTP draft state).
-// Holds ResourcePtrs to both the target (main) and draft (MTP) contexts so
-// they stay alive while a speculative session is in flight. Counters are
-// updated by the streaming generate_mtp_tokens NIF and read lock-free by
-// speculative_stats; relaxed ordering is sufficient because readers tolerate
-// a slightly stale snapshot and there is no cross-counter invariant to
-// preserve.
+// RAII wrapper for common_speculative* (MTP, DFlash, DSpark, EAGLE-3,
+// draft-simple, and zero-draft n-gram self-speculation).
+// Holds ResourcePtrs to the target context and (when present) draft context so
+// they stay alive while a speculative session is in flight. Zero-draft n-gram
+// types leave `has_ctx_dft == false`.
 class LlamaSpeculative {
 public:
     common_speculative* spec;
     fine::ResourcePtr<LlamaContext> ctx_tgt;
     fine::ResourcePtr<LlamaContext> ctx_dft;
+    bool has_ctx_dft = false;
     uint32_t n_draft;
+    uint32_t n_seq = 1;
 
     // True when ctx_tgt requires checkpointing for partial draft rollback
     // (e.g. hybrid models like Qwen 3.6 MoE with GDN layers). Captured once
     // at speculative_init time. Dense attention-only models report
     // COMMON_CONTEXT_SEQ_RM_TYPE_PART and skip the checkpoint path entirely.
     bool needs_ckpt;
+
+    // True when ctx_tgt supports arbitrary partial seq_rm (for prefix reuse
+    // across calls on a reused single-sequence speculative session).
+    bool can_partial_rm = false;
+
+    // Prefix cache for seq 0 in generate_mtp_tokens: tracks the exact tokens
+    // currently resident in ctx_tgt (and ctx_dft when present).
+    std::vector<llama_token> cached_tokens;
+
+    // Per-sequence token history for multi-sequence Server speculation
+    // (e.g. n-gram self-speculation inside batch_eval_sample_spec).
+    std::vector<std::vector<llama_token>> seq_prompts;
 
     std::atomic<uint64_t> n_iters{0};
     std::atomic<uint64_t> n_drafts_generated{0};
@@ -363,19 +483,7 @@ public:
     std::atomic<uint64_t> us_draft{0};
     std::atomic<uint64_t> us_verify{0};
     std::atomic<uint64_t> us_sample{0};
-    // Recurrent-state save/restore, which only hybrid models pay (needs_ckpt).
-    // Broken out of us_other because on a model like Qwen 3.8 — 48 SSM layers
-    // beside 16 attention ones — the snapshot is over a hundred MiB and taken
-    // every iteration, which is enough on its own to make speculation a net
-    // loss. Attributing it to "other" hid that behind a bucket whose documented
-    // cause is GPU-sync waits.
     std::atomic<uint64_t> us_ckpt{0};
-    // Everything in the speculative iter NOT inside the three hot-path
-    // timers above. On Metal this is dominated by implicit GPU-sync waits
-    // from the previous iter's async verify decode (llama_process returns
-    // before the command buffer completes; the wait lands on the next
-    // unrelated allocation in the next iter). Sum of draft+verify+sample
-    // +other ≈ us_total.
     std::atomic<uint64_t> us_other{0};
     std::atomic<uint64_t> us_total{0};
 
@@ -388,14 +496,20 @@ public:
 
     LlamaSpeculative(common_speculative* s,
                      fine::ResourcePtr<LlamaContext> tgt,
-                     fine::ResourcePtr<LlamaContext> dft,
+                     std::optional<fine::ResourcePtr<LlamaContext>> dft,
                      uint32_t n,
-                     bool ckpt)
+                     uint32_t seqs,
+                     bool ckpt,
+                     bool partial_rm)
         : spec(s)
         , ctx_tgt(std::move(tgt))
-        , ctx_dft(std::move(dft))
+        , ctx_dft(dft ? std::move(*dft) : fine::ResourcePtr<LlamaContext>{})
+        , has_ctx_dft(dft.has_value())
         , n_draft(n)
+        , n_seq(seqs)
         , needs_ckpt(ckpt)
+        , can_partial_rm(partial_rm)
+        , seq_prompts(seqs)
     {
         live::add(this);
     }

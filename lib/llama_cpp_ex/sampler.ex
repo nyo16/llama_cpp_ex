@@ -182,6 +182,17 @@ defmodule LlamaCppEx.Sampler do
   @spec reset(t()) :: :ok
   def reset(%__MODULE__{ref: ref}), do: LlamaCppEx.NIF.sampler_reset(ref)
 
+  @doc """
+  Clones an existing sampler chain, including any compiled grammar state.
+
+  Cloning copies parsed GBNF rules directly without re-parsing the grammar
+  string or recompiling trigger regexes.
+  """
+  @spec clone(t()) :: t()
+  def clone(%__MODULE__{ref: ref, model: model}) do
+    %__MODULE__{ref: LlamaCppEx.NIF.sampler_clone(ref), model: model}
+  end
+
   @doc "Accepts a token (updates sampler internal state)."
   @spec accept(t(), integer()) :: :ok
   def accept(%__MODULE__{ref: ref}, token), do: LlamaCppEx.NIF.sampler_accept(ref, token)

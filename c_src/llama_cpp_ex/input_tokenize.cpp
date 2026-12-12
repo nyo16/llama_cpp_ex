@@ -25,25 +25,37 @@ bool is_guarded(const special_tokens::token & tok, input_policy policy) {
 }
 
 // llama_tokenize of text[off, off + len), appended to out.
+// Pre-sizes for the common <= 1 token/byte case so llama_tokenize runs once
+// instead of twice (upstream's nullptr/0 probe executes the full tokenizer and
+// discards the result). Retries only if the output exceeds the initial guess.
 void tokenize_into(std::vector<llama_token> & out, const llama_vocab * vocab, const std::string & text,
                    size_t off, size_t len, bool add_special, bool parse_special) {
     if (len > INT32_MAX) {
         throw std::runtime_error("tokenization failed: text too long");
     }
-    const char * p = text.data() + off;
-    int32_t n = llama_tokenize(vocab, p, (int32_t) len, nullptr, 0, add_special, parse_special);
-    if (n == INT32_MIN) {
-        throw std::runtime_error("tokenization failed: too many tokens");
-    }
-    if (n == 0) {
+    if (len == 0 && !add_special) {
         return;
     }
+    const char * p = text.data() + off;
     const size_t base = out.size();
-    out.resize(base + (size_t) std::abs(n));
-    n = llama_tokenize(vocab, p, (int32_t) len, out.data() + base, (int32_t) (out.size() - base), add_special,
-                       parse_special);
+    const size_t guess = len + (add_special ? 2 : 0) + 16;
+    const size_t cap = std::min<size_t>(guess, (size_t) INT32_MAX);
+    out.resize(base + cap);
+    int32_t n = llama_tokenize(vocab, p, (int32_t) len, out.data() + base, (int32_t) cap, add_special,
+                               parse_special);
+    if (n == INT32_MIN) {
+        out.resize(base);
+        throw std::runtime_error("tokenization failed: too many tokens");
+    }
     if (n < 0) {
-        throw std::runtime_error("tokenization failed");
+        const size_t need = (size_t) (-n);
+        out.resize(base + need);
+        n = llama_tokenize(vocab, p, (int32_t) len, out.data() + base, (int32_t) need, add_special,
+                           parse_special);
+        if (n < 0) {
+            out.resize(base);
+            throw std::runtime_error("tokenization failed");
+        }
     }
     out.resize(base + (size_t) n);
 }
@@ -77,6 +89,11 @@ special_tokens::special_tokens(const llama_vocab * vocab) {
     // match at one position, so the order among them does not change a result.
     std::stable_sort(tokens.begin(), tokens.end(),
                      [](const token & a, const token & b) { return a.text.size() > b.text.size(); });
+    for (size_t i = 0; i < tokens.size(); i++) {
+        const std::string & s = tokens[i].text;
+        max_len_ = std::max(max_len_, s.size());
+        by_first_[(unsigned char) s[0]].push_back(i);
+    }
 }
 
 std::vector<llama_token> tokenize_pieces(
@@ -114,24 +131,39 @@ std::vector<llama_token> tokenize_pieces(
     // Fast path: no guarded token's text overlaps an input range, so llama.cpp's
     // own partition cannot produce a special token from input, and tokenizing
     // the joined text is both safe and exactly what it was before input pieces
-    // were tracked. A match overlapping [a, b) starts in [a - L + 1, b), so it
-    // lies inside the window searched here.
+    // were tracked. A match overlapping [a, b) starts in [a - L + 1, b), so a
+    // single first-byte-indexed scan over [a - (max_len - 1), b) checks every
+    // guarded token in O(window_len) instead of O(|specials| * window_len).
     bool clash = false;
-    for (const auto & [a, b] : inputs) {
-        for (const auto & tok : specials.all()) {
-            if (!guarded(tok)) {
-                continue;
+    const size_t max_len = specials.max_len();
+    const auto & by_first = specials.by_first();
+    const auto & all_toks = specials.all();
+    if (max_len > 0) {
+        for (const auto & [a, b] : inputs) {
+            const size_t start = a >= max_len - 1 ? a - (max_len - 1) : 0;
+            for (size_t pos = start; pos < b; pos++) {
+                const auto & bucket = by_first[(unsigned char) text[pos]];
+                if (bucket.empty()) {
+                    continue;
+                }
+                for (const size_t idx : bucket) {
+                    const auto & tok = all_toks[idx];
+                    if (!guarded(tok)) {
+                        continue;
+                    }
+                    const size_t L = tok.text.size();
+                    if (pos + L > a && pos + L <= text.size() && text.compare(pos, L, tok.text) == 0) {
+                        clash = true;
+                        break;
+                    }
+                }
+                if (clash) {
+                    break;
+                }
             }
-            const size_t L     = tok.text.size();
-            const size_t start = a >= L - 1 ? a - (L - 1) : 0;
-            const size_t end   = std::min(text.size(), b + L - 1);
-            if (end - start >= L && std::string_view(text.data() + start, end - start).find(tok.text) != std::string_view::npos) {
-                clash = true;
+            if (clash) {
                 break;
             }
-        }
-        if (clash) {
-            break;
         }
     }
 
@@ -255,22 +287,26 @@ caller_text_guard::caller_text_guard(const special_tokens & specials, input_poli
         for (size_t k = 1; k < t.size(); k++) {
             prefixes.insert(t.substr(0, k));
             suffixes.insert(t.substr(t.size() - k));
+            prefix_ends[(unsigned char) t[k - 1]] = true;
+            suffix_starts[(unsigned char) t[t.size() - k]] = true;
         }
     }
 }
 
 std::string caller_text_guard::protect(const std::string & s, const std::string & nonce,
                                        std::vector<std::string> & originals) const {
-    if (texts.empty()) {
+    if (texts.empty() || s.empty()) {
         return s;
     }
     const size_t n = s.size();
     std::vector<std::pair<size_t, size_t>> spans;
     // the longest start of s that ends a token's text
-    for (size_t k = std::min(n, max_len - 1); k > 0; k--) {
-        if (suffixes.count(s.substr(0, k))) {
-            spans.emplace_back(0, k);
-            break;
+    if (max_len > 1 && suffix_starts[(unsigned char) s[0]]) {
+        for (size_t k = std::min(n, max_len - 1); k > 0; k--) {
+            if (suffixes.find(std::string_view(s.data(), k)) != suffixes.end()) {
+                spans.emplace_back(0, k);
+                break;
+            }
         }
     }
     // each token text in s
@@ -285,10 +321,12 @@ std::string caller_text_guard::protect(const std::string & s, const std::string 
         }
     }
     // the longest end of s that starts a token's text
-    for (size_t k = std::min(n, max_len - 1); k > 0; k--) {
-        if (prefixes.count(s.substr(n - k))) {
-            spans.emplace_back(n - k, n);
-            break;
+    if (max_len > 1 && prefix_ends[(unsigned char) s[n - 1]]) {
+        for (size_t k = std::min(n, max_len - 1); k > 0; k--) {
+            if (prefixes.find(std::string_view(s.data() + n - k, k)) != prefixes.end()) {
+                spans.emplace_back(n - k, n);
+                break;
+            }
         }
     }
     if (spans.empty()) {

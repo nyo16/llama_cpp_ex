@@ -49,9 +49,9 @@ defmodule LlamaCppEx.MTPTest do
     end
 
     test "an unknown type is refused before any context exists" do
-      for type <- [:eagle3, "dflash", nil] do
+      for type <- [:bogus_spec, "dflash", nil, []] do
         assert {:error, message} = MTP.init(@unloaded, type: type)
-        assert message =~ ":type must be :mtp, :dflash or :dspark"
+        assert message =~ ":type must be one of"
       end
     end
   end

@@ -53,7 +53,9 @@ defmodule LlamaCppEx.Context do
     :yarn_orig_ctx,
     :attention_type,
     :no_perf,
-    :swa_full
+    :swa_full,
+    :moe_cache_size,
+    :moe_cache_cpu_share
   ]
 
   @structural_option_keys [
@@ -64,7 +66,9 @@ defmodule LlamaCppEx.Context do
     :pooling_type,
     :ctx_type,
     :n_rs_seq,
-    :ctx_other
+    :ctx_other,
+    :n_outputs_max,
+    :n_outputs_max_per_seq
   ]
 
   @doc """
@@ -200,6 +204,12 @@ defmodule LlamaCppEx.Context do
     n_rs_seq = Keyword.get(opts, :n_rs_seq, 0)
     ctx_other = Keyword.get(opts, :ctx_other)
 
+    # Output buffer & MoE expert cache sizing
+    n_outputs_max = Keyword.get(opts, :n_outputs_max, 0)
+    n_outputs_max_per_seq = Keyword.get(opts, :n_outputs_max_per_seq, 0)
+    moe_cache_size = Keyword.get(opts, :moe_cache_size, 0)
+    moe_cache_cpu_share = Keyword.get(opts, :moe_cache_cpu_share, 0.0) / 1
+
     case ctx_other_for_nif(ctx_other) do
       {:error, _} = error ->
         error
@@ -234,7 +244,11 @@ defmodule LlamaCppEx.Context do
                kv_unified,
                ctx_type,
                n_rs_seq,
-               ctx_other_ref
+               ctx_other_ref,
+               n_outputs_max,
+               n_outputs_max_per_seq,
+               moe_cache_size,
+               moe_cache_cpu_share
              ) do
           {:ok, ref} ->
             {:ok, %__MODULE__{ref: ref, model: model, ctx_other: ctx_other_struct}}
@@ -274,6 +288,31 @@ defmodule LlamaCppEx.Context do
   @spec decode(t(), [integer()]) :: :ok | {:error, String.t()}
   def decode(%__MODULE__{ref: ref}, tokens) when is_list(tokens) do
     LlamaCppEx.NIF.decode(ref, tokens)
+  end
+
+  @doc """
+  Saves a sequence's KV cache state and its token history to a file on disk.
+
+  Useful for persisting long system prompts across restarts without re-prefilling.
+  Returns `{:ok, bytes_written}` or `{:error, reason}`.
+  """
+  @spec save_seq_file(t(), Path.t(), non_neg_integer(), [integer()]) ::
+          {:ok, non_neg_integer()} | {:error, String.t()}
+  def save_seq_file(%__MODULE__{ref: ref}, path, seq_id, tokens)
+      when is_binary(path) and is_integer(seq_id) and is_list(tokens) do
+    LlamaCppEx.NIF.state_seq_save_file(ref, path, seq_id, tokens)
+  end
+
+  @doc """
+  Loads a previously saved sequence KV cache state from disk into `dest_seq_id`.
+
+  Returns `{:ok, tokens, bytes_read}` or `{:error, reason}`.
+  """
+  @spec load_seq_file(t(), Path.t(), non_neg_integer(), non_neg_integer()) ::
+          {:ok, [integer()], non_neg_integer()} | {:error, String.t()}
+  def load_seq_file(%__MODULE__{ref: ref}, path, dest_seq_id, max_tokens \\ 0)
+      when is_binary(path) and is_integer(dest_seq_id) and is_integer(max_tokens) do
+    LlamaCppEx.NIF.state_seq_load_file(ref, path, dest_seq_id, max_tokens)
   end
 
   @doc """

@@ -1,40 +1,19 @@
 defmodule LlamaCppEx.Server.PromptCache do
   @moduledoc false
   # Level-2 prompt cache for `LlamaCppEx.Server`: KV states of evicted slots kept
-  # in RAM under a byte budget, FIFO.
-  #
-  # ## Why this is a module
-  #
-  # The `3b62421` decomposition moved only scheduling out of `LlamaCppEx.Server`
-  # (slot selection, 88 lines; batch strategies, 206) and its commit message
-  # pre-argued that the RAM cache was inseparable because it touches server state.
-  # The code said otherwise: the coupling was to three fields (`ram_cache`,
-  # `ram_cache_bytes`, `prompt_cache_ram_mb`) plus `ctx.ref`, and the cache's own
-  # rules — the minimum-tokens floor, the f_keep restore bar, tenant scoping, FIFO
-  # eviction, coverage — never read anything else. Two of its functions had to be
-  # `@doc false` public just so tests could reach them, which is the usual sign
-  # that a boundary wants to exist.
-  #
-  # So the state is a struct with the budget inside it, and the two former
-  # `@doc false` escape hatches (`covers?/4`, `evict_to_budget/2`) are simply this
-  # module's public API.
-  #
-  # ## What stays in `LlamaCppEx.Server`
-  #
-  # Everything that drives the NIF against a live context. `save/4` and
-  # `restore/4` take `ctx_ref` and `seq_id` because serializing and restoring a
-  # sequence's KV is inherently a context operation, and the context is owned by a
-  # single process by invariant (see `c_src/llama_cpp_ex/llama_nif.h`) — that is
-  # also why this work cannot be moved to a `Task`.
+  # in RAM under a byte budget, with LRU eviction, prefix superseding, and a
+  # chunk-hashed prefix index for fast multi-entry lookup.
   #
   # ## Entries
   #
   # `%{tokens: [token_id], len: n, bin: binary, bytes: n, scope: term}`. `len` is
-  # the number of KV positions the blob holds, which equals `length(tokens)`;
-  # it is stored because that is the number every decision here compares against
-  # and recomputing it per candidate per request is exactly the kind of waste the
-  # perf audit found elsewhere. `scope` is the `:cache_scope` of the request that
-  # produced the entry — see `covers?/4`.
+  # the number of KV positions the blob holds, which equals `length(tokens)`.
+  # `entries` is kept in LRU order (oldest / least recently used at the head,
+  # newest / most recently used at the tail), so `evict_to_budget/1` always drops
+  # from the head. Entries created via `save/5` also carry `:blocks` (64-token
+  # block hashes + tail pointers) and are indexed in `:index` by
+  # `{scope, first_token}` for O(1) scope/first-token filtering and
+  # O(lcp / 64 + 64) prefix matching across many entries.
 
   require Logger
 
@@ -47,20 +26,27 @@ defmodule LlamaCppEx.Server.PromptCache do
   # (llama-server's f_keep heuristic) — restoring is a KV-sized memcpy.
   @min_keep 0.25
 
-  defstruct entries: [], bytes: 0, budget_bytes: 0
+  # Token block size for chunk-hashed prefix acceleration.
+  @block_size 64
+  @hash_range 0xFFFFFFFF
+
+  defstruct entries: [], bytes: 0, budget_bytes: 0, index: %{}
 
   @type entry :: %{
-          tokens: [integer()],
-          len: non_neg_integer(),
-          bin: binary(),
-          bytes: non_neg_integer(),
-          scope: term()
+          required(:tokens) => [integer()],
+          required(:len) => non_neg_integer(),
+          required(:bin) => binary(),
+          required(:bytes) => non_neg_integer(),
+          required(:scope) => term(),
+          optional(:id) => reference(),
+          optional(:blocks) => tuple()
         }
 
   @type t :: %__MODULE__{
           entries: [entry()],
           bytes: non_neg_integer(),
-          budget_bytes: non_neg_integer()
+          budget_bytes: non_neg_integer(),
+          index: %{{term(), integer()} => [entry()]}
         }
 
   @doc "A cache with a budget of `mb` megabytes. `0` disables it."
@@ -79,6 +65,34 @@ defmodule LlamaCppEx.Server.PromptCache do
   def size(%__MODULE__{entries: entries}), do: length(entries)
 
   @doc """
+  Marks `entry` as most-recently-used (moves it to the tail of `entries`).
+  Called on a RAM cache hit so hot prefixes are not evicted before cold ones.
+  """
+  @spec touch(t(), entry()) :: t()
+  def touch(%__MODULE__{entries: entries} = cache, entry) do
+    case extract_entry(entries, entry, []) do
+      {:found, matched, rest} ->
+        %{cache | entries: rest ++ [matched]}
+
+      :not_found ->
+        cache
+    end
+  end
+
+  defp extract_entry([], _target, _acc), do: :not_found
+
+  defp extract_entry([h | t], target, acc) do
+    if same_entry?(h, target) do
+      {:found, h, Enum.reverse(acc, t)}
+    else
+      extract_entry(t, target, [h | acc])
+    end
+  end
+
+  defp same_entry?(%{id: id}, %{id: id}) when is_reference(id), do: true
+  defp same_entry?(a, b), do: a == b
+
+  @doc """
   Whether an existing entry already covers `cached_pos` tokens of `cached_tokens`
   within `scope`.
 
@@ -90,15 +104,38 @@ defmodule LlamaCppEx.Server.PromptCache do
   @spec covers?(t() | [entry()], [integer()], non_neg_integer(), term()) :: boolean()
   def covers?(cache_or_entries, cached_tokens, cached_pos, scope \\ nil)
 
-  def covers?(%__MODULE__{entries: entries}, cached_tokens, cached_pos, scope) do
-    covers?(entries, cached_tokens, cached_pos, scope)
+  def covers?(%__MODULE__{entries: []}, _cached_tokens, _cached_pos, _scope), do: false
+
+  def covers?(%__MODULE__{} = cache, cached_tokens, cached_pos, scope) do
+    candidates = lookup_candidates(cache, cached_tokens, scope)
+    covers_candidates?(candidates, cached_tokens, cached_pos, scope)
   end
 
   def covers?(entries, cached_tokens, cached_pos, scope) when is_list(entries) do
-    Enum.any?(entries, fn entry ->
-      entry.scope == scope and entry.len >= cached_pos and
-        Slots.common_prefix_length(cached_tokens, entry.tokens) == cached_pos
-    end)
+    covers_candidates?(entries, cached_tokens, cached_pos, scope)
+  end
+
+  defp covers_candidates?(entries, cached_tokens, cached_pos, scope) do
+    eligible =
+      Enum.filter(entries, fn entry ->
+        entry.scope == scope and entry.len >= cached_pos
+      end)
+
+    case eligible do
+      [] ->
+        false
+
+      [single] ->
+        Slots.common_prefix_length(cached_tokens, single.tokens) == cached_pos
+
+      many ->
+        prompt_blocks =
+          if cached_pos >= @block_size, do: build_blocks(cached_tokens), else: nil
+
+        Enum.any?(many, fn entry ->
+          lcp_with_blocks(cached_tokens, prompt_blocks, entry) == cached_pos
+        end)
+    end
   end
 
   @doc """
@@ -109,39 +146,33 @@ defmodule LlamaCppEx.Server.PromptCache do
   be worth a KV-sized copy, an existing entry already covers it, or the blob is
   bigger than the whole budget (degrade to disabled, never OOM).
 
+  When `seq_rm_kind != :full`, any existing same-scope entry that is a strict
+  prefix of the new entry is superseded and removed immediately so multi-turn
+  conversations do not occupy multiple redundant copies of their own history.
+
   The checks are ordered cheapest-first on purpose: `state_seq_get_size` alone is
   ~60 µs at `n_ctx=131072`, and `state_seq_get_data` copies the whole blob, so
   neither runs until the free checks have failed to rule the save out.
   """
-  @spec save(t(), reference(), non_neg_integer(), map()) ::
+  @spec save(t(), reference(), non_neg_integer(), map(), atom()) ::
           {t(), saved :: entry() | nil, evicted :: [entry()]}
-  def save(%__MODULE__{budget_bytes: 0} = cache, _ctx_ref, _seq_id, _slot),
+  def save(cache, ctx_ref, seq_id, slot, seq_rm_kind \\ :part)
+
+  def save(%__MODULE__{budget_bytes: 0} = cache, _ctx_ref, _seq_id, _slot, _seq_rm_kind),
     do: {cache, nil, []}
 
-  def save(%__MODULE__{} = cache, ctx_ref, seq_id, slot) do
+  def save(%__MODULE__{} = cache, ctx_ref, seq_id, slot, seq_rm_kind) do
     with true <- slot.cached_pos >= @min_tokens,
          false <- covers?(cache, slot.cached_tokens, slot.cached_pos, slot.cache_scope),
          bytes = LlamaCppEx.NIF.state_seq_get_size(ctx_ref, seq_id),
          true <- bytes > 0 and bytes <= cache.budget_bytes,
          {:ok, bin} <- LlamaCppEx.NIF.state_seq_get_data(ctx_ref, seq_id) do
-      entry = %{
-        tokens: slot.cached_tokens,
-        len: slot.cached_pos,
-        bin: bin,
-        bytes: bytes,
-        scope: slot.cache_scope
-      }
-
-      cache = %{cache | entries: cache.entries ++ [entry], bytes: cache.bytes + bytes}
+      entry = make_entry(slot.cached_tokens, slot.cached_pos, bin, bytes, slot.cache_scope)
+      {cache, superseded} = drop_superseded(cache, entry, seq_rm_kind)
+      cache = insert_entry(cache, entry)
       {cache, evicted} = evict_to_budget(cache)
-      {cache, entry, evicted}
+      {cache, entry, superseded ++ evicted}
     else
-      # A NIF failure and "the caller declined the save" used to be the same
-      # `_ -> {cache, nil, []}`. Four of the five clauses above are policy
-      # decisions and are correctly silent; this one is not. The operator symptom
-      # was "the RAM prompt cache mysteriously never populates" with no way to
-      # tell it from a normal decline, and the symmetric operation already
-      # disagreed — `Server.apply_ram_restore/4` logs on restore failure.
       {:error, reason} ->
         Logger.warning(
           "LlamaCppEx.Server.PromptCache: state_seq_get_data failed for seq #{seq_id} " <>
@@ -156,7 +187,64 @@ defmodule LlamaCppEx.Server.PromptCache do
   end
 
   @doc """
-  FIFO eviction down to the budget. Returns the cache and the entries dropped.
+  Inserts an already-built entry into the cache (superseding redundant shorter
+  prefixes when `seq_rm_kind != :full` and evicting LRU entries down to budget).
+  """
+  @spec put_entry(t(), [integer()], binary(), term(), atom()) :: {t(), entry(), [entry()]}
+  def put_entry(%__MODULE__{} = cache, tokens, bin, scope \\ nil, seq_rm_kind \\ :part)
+      when is_list(tokens) and is_binary(bin) do
+    entry = make_entry(tokens, length(tokens), bin, byte_size(bin), scope)
+    {cache, superseded} = drop_superseded(cache, entry, seq_rm_kind)
+    cache = insert_entry(cache, entry)
+    {cache, evicted} = evict_to_budget(cache)
+    {cache, entry, superseded ++ evicted}
+  end
+
+  defp make_entry(tokens, len, bin, bytes, scope) do
+    %{
+      id: make_ref(),
+      tokens: tokens,
+      len: len,
+      bin: bin,
+      bytes: bytes,
+      scope: scope,
+      blocks: build_blocks(tokens)
+    }
+  end
+
+  # On models that support partial seq_rm, a newly saved entry strictly subsumes
+  # any existing same-scope entry whose tokens are a prefix of it. Dropping
+  # superseded prefixes prevents a multi-turn conversation from filling the RAM
+  # cache with N overlapping copies of itself.
+  defp drop_superseded(cache, _entry, :full), do: {cache, []}
+  defp drop_superseded(%__MODULE__{entries: []} = cache, _entry, _kind), do: {cache, []}
+
+  defp drop_superseded(%__MODULE__{} = cache, new_entry, _kind) do
+    {superseded, kept} =
+      Enum.split_with(cache.entries, fn existing ->
+        existing.scope == new_entry.scope and existing.len <= new_entry.len and
+          lcp_with_blocks(new_entry.tokens, new_entry.blocks, existing) == existing.len
+      end)
+
+    case superseded do
+      [] ->
+        {cache, []}
+
+      dropped ->
+        dropped_bytes = Enum.reduce(dropped, 0, &(&1.bytes + &2))
+        index = remove_from_index(cache.index, dropped)
+        {%{cache | entries: kept, bytes: cache.bytes - dropped_bytes, index: index}, dropped}
+    end
+  end
+
+  defp insert_entry(%__MODULE__{} = cache, entry) do
+    index = add_to_index(cache.index, entry)
+    %{cache | entries: cache.entries ++ [entry], bytes: cache.bytes + entry.bytes, index: index}
+  end
+
+  @doc """
+  LRU eviction down to the budget. Drops entries from the head of `entries`
+  (least recently used first) and returns the updated cache and dropped entries.
 
   The empty-cache clause is defensive: entries larger than the whole budget are
   never stored, so over-budget implies non-empty today.
@@ -166,11 +254,18 @@ defmodule LlamaCppEx.Server.PromptCache do
 
   defp evict_to_budget(%__MODULE__{bytes: bytes, budget_bytes: budget} = cache, acc)
        when bytes <= budget do
-    {cache, Enum.reverse(acc)}
+    case acc do
+      [] ->
+        {cache, []}
+
+      dropped ->
+        evicted = Enum.reverse(dropped)
+        {%{cache | index: remove_from_index(cache.index, evicted)}, evicted}
+    end
   end
 
   defp evict_to_budget(%__MODULE__{entries: []} = cache, acc) do
-    {%{cache | bytes: 0}, Enum.reverse(acc)}
+    {%{cache | bytes: 0, index: %{}}, Enum.reverse(acc)}
   end
 
   defp evict_to_budget(%__MODULE__{entries: [evicted | rest]} = cache, acc) do
@@ -185,34 +280,72 @@ defmodule LlamaCppEx.Server.PromptCache do
   tail to be trimmable on this model: `seq_rm_kind` `:full` (hybrid GDN) cannot
   trim a partial range, so only an exact-length match is usable there.
 
-  `lcp` is capped at `length(tokens) - 1`: the last prompt token must still be
-  decoded to produce logits for the first sampled token.
+  Usability is checked *before* selecting the longest match, so an unusable
+  longer entry (e.g. failing f_keep or requiring a partial trim on `:full`)
+  never shadows a usable shorter entry. Ties in `lcp` prefer the smaller blob
+  for faster restore.
+
+  `lcp` is capped at `n_tokens - 1`: the last prompt token must still be decoded
+  to produce logits for the first sampled token.
   """
-  @spec best_candidate(t(), [integer()], term(), atom()) :: {entry(), non_neg_integer()} | nil
-  def best_candidate(%__MODULE__{entries: []}, _tokens, _scope, _seq_rm_kind), do: nil
+  @spec best_candidate(t(), [integer()], term(), atom(), non_neg_integer() | nil) ::
+          {entry(), non_neg_integer()} | nil
+  def best_candidate(cache, tokens, scope, seq_rm_kind, n_tokens \\ nil)
 
-  def best_candidate(%__MODULE__{entries: entries}, tokens, scope, seq_rm_kind) do
-    max_reuse = length(tokens) - 1
+  def best_candidate(%__MODULE__{entries: []}, _tokens, _scope, _seq_rm_kind, _n_tokens), do: nil
+  def best_candidate(%__MODULE__{}, [], _scope, _seq_rm_kind, _n_tokens), do: nil
 
-    case Enum.filter(entries, &(&1.scope == scope)) do
-      [] -> nil
-      candidates -> pick_candidate(candidates, tokens, max_reuse, seq_rm_kind)
+  def best_candidate(%__MODULE__{} = cache, tokens, scope, seq_rm_kind, n_tokens) do
+    prompt_len = n_tokens || length(tokens)
+    max_reuse = prompt_len - 1
+
+    if max_reuse <= 0 do
+      nil
+    else
+      candidates =
+        cache
+        |> lookup_candidates(tokens, scope)
+        |> Enum.filter(&(&1.scope == scope))
+
+      case candidates do
+        [] -> nil
+        list -> pick_candidate(list, tokens, max_reuse, seq_rm_kind)
+      end
     end
   end
 
   defp pick_candidate(candidates, tokens, max_reuse, seq_rm_kind) do
-    {entry, lcp} =
-      candidates
-      |> Enum.map(fn entry ->
-        {entry, min(Slots.common_prefix_length(tokens, entry.tokens), max_reuse)}
-      end)
-      |> Enum.max_by(fn {_entry, lcp} -> lcp end)
+    prompt_blocks =
+      case candidates do
+        [_single] -> nil
+        _many -> if max_reuse >= @block_size, do: build_blocks(tokens), else: nil
+      end
 
-    usable? =
-      lcp > 0 and lcp / entry.len >= @min_keep and
-        (lcp == entry.len or seq_rm_kind != :full)
+    Enum.reduce(candidates, nil, fn entry, best ->
+      raw_lcp = lcp_with_blocks(tokens, prompt_blocks, entry)
+      lcp = min(raw_lcp, max_reuse)
 
-    if usable?, do: {entry, lcp}
+      usable? =
+        lcp > 0 and lcp / entry.len >= @min_keep and
+          (lcp == entry.len or seq_rm_kind != :full)
+
+      cond do
+        not usable? ->
+          best
+
+        best == nil ->
+          {entry, lcp}
+
+        lcp > elem(best, 1) ->
+          {entry, lcp}
+
+        lcp == elem(best, 1) and entry.bytes < elem(best, 0).bytes ->
+          {entry, lcp}
+
+        true ->
+          best
+      end
+    end)
   end
 
   @doc """
@@ -233,22 +366,6 @@ defmodule LlamaCppEx.Server.PromptCache do
 
   defp trim_restored_tail(_ctx_ref, _seq_id, entry, lcp) when lcp >= entry.len, do: {:ok, lcp}
 
-  # `memory_seq_rm` *returns false*, it does not raise, when the memory module
-  # refuses the range: `llama_memory_recurrent::seq_rm` only honours a partial
-  # rollback of at most `n_rs_seq` positions
-  # (`vendor/llama.cpp/src/llama-memory-recurrent.cpp:181-187`) and returns false
-  # beyond that. The Elixir-side guard covered only `seq_rm_kind == :full`, so on
-  # an `:rs` context this was a `MatchError` inside the Server's tick — a crash of
-  # the process holding the model for a condition whose correct answer is
-  # "re-prefill".
-  #
-  # Latent today: `:n_rs_seq` defaults to 0 and is not in
-  # `Context.tuning_option_keys/0`, so `Options.validate!/3` rejects it. It fires
-  # the day that changes.
-  #
-  # The blob is already in KV at this point, so a refused trim leaves positions
-  # past `lcp` that the caller believes are gone. Dropping the whole sequence is
-  # the only safe answer.
   defp trim_restored_tail(ctx_ref, seq_id, _entry, lcp) do
     if LlamaCppEx.NIF.memory_seq_rm(ctx_ref, seq_id, lcp, -1) do
       {:ok, lcp}
@@ -261,4 +378,105 @@ defmodule LlamaCppEx.Server.PromptCache do
     _ = LlamaCppEx.NIF.memory_seq_rm(ctx_ref, seq_id, 0, -1)
     {:error, reason}
   end
+
+  # --- Bucket index + chunk-hashed prefix matching ---
+
+  # When `index` is populated (all caches built via `save/5` / `put_entry/5`),
+  # look up only entries sharing `{scope, first_token}` in O(1). When `index` is
+  # empty on a non-empty cache (e.g. a hand-constructed `%PromptCache{}` struct
+  # in unit tests), fall back cleanly to scanning `entries`.
+  defp lookup_candidates(%__MODULE__{index: index}, [first | _], scope)
+       when map_size(index) > 0 do
+    case Map.get(index, {scope, first}) do
+      nil -> []
+      bucket -> bucket
+    end
+  end
+
+  defp lookup_candidates(%__MODULE__{entries: entries}, _tokens, _scope), do: entries
+
+  defp add_to_index(index, %{tokens: [first | _], scope: scope} = entry) do
+    key = {scope, first}
+    Map.update(index, key, [entry], &[entry | &1])
+  end
+
+  defp add_to_index(index, _entry), do: index
+
+  defp remove_from_index(index, _dropped) when map_size(index) == 0, do: index
+
+  defp remove_from_index(index, dropped) do
+    Enum.reduce(dropped, index, fn
+      %{tokens: [first | _], scope: scope} = entry, acc ->
+        key = {scope, first}
+
+        case Map.get(acc, key) do
+          nil ->
+            acc
+
+          bucket ->
+            case Enum.reject(bucket, &same_entry?(&1, entry)) do
+              [] -> Map.delete(acc, key)
+              rest -> Map.put(acc, key, rest)
+            end
+        end
+
+      _entry, acc ->
+        acc
+    end)
+  end
+
+  # Builds a tuple of `{hash64, tail_ptr}` for each full `@block_size`-token
+  # block, plus a trailing `{:tail, tail_ptr}` entry pointing at the remainder
+  # after the last full block. `tail_ptr` is a direct reference into `tokens`
+  # (zero token copying).
+  defp build_blocks(tokens) do
+    tokens
+    |> chunk_blocks([])
+    |> Enum.reverse()
+    |> List.to_tuple()
+  end
+
+  defp chunk_blocks(tokens, acc) do
+    case take_block(tokens, @block_size, []) do
+      {:full, block, rest} ->
+        h1 = :erlang.phash2(block, @hash_range)
+        h2 = :erlang.phash2({0x9E3779B9, block}, @hash_range)
+        chunk_blocks(rest, [{{h1, h2}, tokens} | acc])
+
+      :short ->
+        [{:tail, tokens} | acc]
+    end
+  end
+
+  defp take_block(rest, 0, acc), do: {:full, acc, rest}
+  defp take_block([], _n, _acc), do: :short
+  defp take_block([h | t], n, acc), do: take_block(t, n - 1, [h | acc])
+
+  # Uses block-hash skipping when both prompt and entry carry `:blocks`, falling
+  # back to plain `Slots.common_prefix_length/2` otherwise.
+  defp lcp_with_blocks(_tokens, prompt_blocks, %{blocks: entry_blocks})
+       when is_tuple(prompt_blocks) and is_tuple(entry_blocks) do
+    skip_matching_blocks(
+      prompt_blocks,
+      entry_blocks,
+      0,
+      min(tuple_size(prompt_blocks), tuple_size(entry_blocks))
+    )
+  end
+
+  defp lcp_with_blocks(tokens, _prompt_blocks, entry) do
+    Slots.common_prefix_length(tokens, entry.tokens)
+  end
+
+  defp skip_matching_blocks(pb, eb, idx, limit) when idx < limit do
+    case {elem(pb, idx), elem(eb, idx)} do
+      {{hash, _tail_a}, {hash, _tail_b}} when is_tuple(hash) ->
+        skip_matching_blocks(pb, eb, idx + 1, limit)
+
+      {{_, tail_a}, {_, tail_b}} ->
+        idx * @block_size + Slots.common_prefix_length(tail_a, tail_b)
+    end
+  end
+
+  defp skip_matching_blocks(_pb, _eb, idx, _limit), do: idx * @block_size
 end

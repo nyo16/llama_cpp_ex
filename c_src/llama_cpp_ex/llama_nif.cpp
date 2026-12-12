@@ -1155,7 +1155,7 @@ LLAMA_NIF(vocab_is_eog, 0);
 
 // --- Tokenization ---
 
-std::vector<int64_t> tokenize(
+fine::Term tokenize(
     ErlNifEnv* env,
     fine::ResourcePtr<LlamaModel> model,
     std::string text,
@@ -1163,23 +1163,37 @@ std::vector<int64_t> tokenize(
     bool parse_special)
 {
     const auto* vocab = model->vocab();
-
-    // First call: get required token count (returns negative)
-    int n = llama_tokenize(vocab, text.c_str(), text.size(), nullptr, 0,
-                           add_special, parse_special);
-
-    std::vector<llama_token> tokens(std::abs(n));
-    n = llama_tokenize(vocab, text.c_str(), text.size(), tokens.data(), tokens.size(),
-                       add_special, parse_special);
-
-    if (n < 0) {
-        throw std::runtime_error("tokenization failed");
+    if (text.size() > static_cast<size_t>(INT32_MAX)) {
+        throw std::runtime_error("tokenization failed: text too long");
     }
 
-    tokens.resize(n);
+    // Single-pass pre-sized buffer: UTF-8 text almost always produces <= len
+    // tokens, avoiding llama_tokenize's double full-pass when probing with 0.
+    const size_t guess = std::min<size_t>(text.size() + (add_special ? 2 : 0) + 16,
+                                          static_cast<size_t>(INT32_MAX));
+    std::vector<llama_token> tokens(guess);
+    int n = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()),
+                           tokens.data(), static_cast<int32_t>(tokens.size()),
+                           add_special, parse_special);
+    if (n == INT32_MIN) {
+        throw std::runtime_error("tokenization failed: too many tokens");
+    }
+    if (n < 0) {
+        tokens.resize(static_cast<size_t>(-n));
+        n = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()),
+                           tokens.data(), static_cast<int32_t>(tokens.size()),
+                           add_special, parse_special);
+        if (n < 0) {
+            throw std::runtime_error("tokenization failed");
+        }
+    }
 
-    // Convert llama_token (int32_t) to int64_t for Elixir
-    return std::vector<int64_t>(tokens.begin(), tokens.end());
+    // Build Erlang list directly from llama_token without copying to int64_t.
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    for (int i = n - 1; i >= 0; --i) {
+        list = enif_make_list_cell(env, enif_make_int(env, tokens[i]), list);
+    }
+    return fine::Term(list);
 }
 // Dirty: measured 862 µs at 1k tokens, 8.56 ms at 10k, 137 ms at 160k — it
 // crosses the 1 ms normal-scheduler budget at ~1160 prompt tokens, and it runs
@@ -1192,25 +1206,37 @@ std::string detokenize(
     std::vector<int64_t> token_ids)
 {
     const auto* vocab = model->vocab();
+    if (token_ids.empty()) {
+        return std::string();
+    }
 
     // Convert int64_t to llama_token
-    std::vector<llama_token> tokens(token_ids.begin(), token_ids.end());
+    std::vector<llama_token> tokens;
+    tokens.reserve(token_ids.size());
+    for (int64_t id : token_ids) {
+        tokens.push_back(static_cast<llama_token>(id));
+    }
 
-    // First call to get required buffer size
-    int n = llama_detokenize(vocab, tokens.data(), tokens.size(), nullptr, 0, false, false);
-    // INT32_MIN: the required size does not fit int32_t, so it has no negation.
+    // Single-pass pre-sized buffer (~8 bytes/token covers typical BPE/SPM pieces).
+    const size_t guess = std::min<size_t>(std::max<size_t>(tokens.size() * 8, 64),
+                                          static_cast<size_t>(INT32_MAX));
+    std::string buf(guess, '\0');
+    int n = llama_detokenize(vocab, tokens.data(), static_cast<int32_t>(tokens.size()),
+                             buf.data(), static_cast<int32_t>(buf.size()), false, false);
     if (n == INT32_MIN) {
         throw std::runtime_error("detokenization failed: output too large");
     }
-
-    std::vector<char> buf(std::abs(n));
-    n = llama_detokenize(vocab, tokens.data(), tokens.size(), buf.data(), buf.size(), false, false);
-
     if (n < 0) {
-        throw std::runtime_error("detokenization failed");
+        buf.resize(static_cast<size_t>(-n));
+        n = llama_detokenize(vocab, tokens.data(), static_cast<int32_t>(tokens.size()),
+                             buf.data(), static_cast<int32_t>(buf.size()), false, false);
+        if (n < 0) {
+            throw std::runtime_error("detokenization failed");
+        }
     }
 
-    return std::string(buf.data(), n);
+    buf.resize(static_cast<size_t>(n));
+    return buf;
 }
 // Dirty: same class as tokenize — measured 1.38 ms at 160k tokens.
 LLAMA_NIF(detokenize, ERL_NIF_DIRTY_JOB_CPU_BOUND);
@@ -1271,16 +1297,31 @@ context_create(
     // Speculative decoding / MTP
     int64_t ctx_type,
     int64_t n_rs_seq,
-    std::optional<fine::ResourcePtr<LlamaContext>> ctx_other)
+    std::optional<fine::ResourcePtr<LlamaContext>> ctx_other,
+    // Output limits & MoE host-spill cache
+    int64_t n_outputs_max,
+    int64_t n_outputs_max_per_seq,
+    int64_t moe_cache_size,
+    double moe_cache_cpu_share)
 {
     auto params = llama_context_default_params();
-    params.n_ctx           = static_cast<uint32_t>(n_ctx);
-    params.n_batch         = static_cast<uint32_t>(n_batch);
-    params.n_ubatch        = static_cast<uint32_t>(n_ubatch);
-    params.n_threads       = static_cast<int32_t>(n_threads);
-    params.n_threads_batch = static_cast<int32_t>(n_threads_batch);
-    params.embeddings      = embeddings;
-    params.pooling_type    = static_cast<enum llama_pooling_type>(pooling_type);
+    params.n_ctx                 = static_cast<uint32_t>(n_ctx);
+    params.n_batch               = static_cast<uint32_t>(n_batch);
+    params.n_ubatch              = static_cast<uint32_t>(n_ubatch);
+    params.n_threads             = static_cast<int32_t>(n_threads);
+    params.n_threads_batch       = static_cast<int32_t>(n_threads_batch);
+    params.embeddings            = embeddings;
+    params.pooling_type          = static_cast<enum llama_pooling_type>(pooling_type);
+    if (n_outputs_max > 0) {
+        params.n_outputs_max = static_cast<uint32_t>(n_outputs_max);
+    }
+    if (n_outputs_max_per_seq > 0) {
+        params.n_outputs_max_per_seq = static_cast<uint32_t>(n_outputs_max_per_seq);
+    }
+    if (moe_cache_size > 0) {
+        params.moe_cache_size = static_cast<size_t>(moe_cache_size);
+    }
+    params.moe_cache_cpu_share = static_cast<float>(moe_cache_cpu_share);
 
     if (n_seq_max > 0) {
         params.n_seq_max = static_cast<uint32_t>(n_seq_max);
@@ -1435,61 +1476,81 @@ sampler_init(
         }
     }
 
-    auto chain_params = llama_sampler_chain_default_params();
-    auto* chain = llama_sampler_chain_init(chain_params);
-
-    // Grammar sampler goes first (before penalties/temperature).
+    // Grammar is kept alongside the chain (not inside it) so LlamaSampler::sample
+    // can run O(1) grammar rejection sampling instead of masking the entire
+    // 100k+ vocabulary on every token.
     //
     // A parse failure must NOT be swallowed: silently omitting the grammar
     // stage turns "give me JSON" into unconstrained generation, which is a
     // validation bypass rather than a cosmetic degradation.
+    llama_sampler* grammar = nullptr;
     if (!grammar_str.empty()) {
-        auto* grammar = make_grammar_sampler(model->vocab(), grammar_str, grammar_root, grammar_lazy,
-                                             trigger_patterns, trigger_tokens, grammar_prefill);
+        grammar = make_grammar_sampler(model->vocab(), grammar_str, grammar_root, grammar_lazy,
+                                       trigger_patterns, trigger_tokens, grammar_prefill);
         if (!grammar) {
-            llama_sampler_free(chain);
             return fine::Error(atoms::invalid_grammar);
         }
-        llama_sampler_chain_add(chain, grammar);
     }
 
+    auto chain_params = llama_sampler_chain_default_params();
+    auto* chain = llama_sampler_chain_init(chain_params);
+
+    const bool has_penalties =
+        penalty_repeat != 1.0 || penalty_freq != 0.0 || penalty_present != 0.0;
+
     // Add samplers in recommended order: penalties -> top_k -> top_p -> min_p -> temp -> dist/greedy
-    if (penalty_repeat != 1.0 || penalty_freq != 0.0 || penalty_present != 0.0) {
+    if (has_penalties) {
         llama_sampler_chain_add(chain,
             llama_sampler_init_penalties(llama_vocab_n_tokens(model->vocab()), 64,
                 static_cast<float>(penalty_repeat),
                 static_cast<float>(penalty_freq), static_cast<float>(penalty_present)));
     }
 
-    if (top_k > 0) {
-        llama_sampler_chain_add(chain, llama_sampler_init_top_k(static_cast<int32_t>(top_k)));
-    }
-
-    if (top_p < 1.0) {
-        llama_sampler_chain_add(chain, llama_sampler_init_top_p(static_cast<float>(top_p), 1));
-    }
-
-    if (min_p > 0.0) {
-        llama_sampler_chain_add(chain, llama_sampler_init_min_p(static_cast<float>(min_p), 1));
-    }
-
     if (temp > 0.0) {
+        if (top_k > 0) {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(static_cast<int32_t>(top_k)));
+        }
+
+        if (top_p < 1.0) {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(static_cast<float>(top_p), 1));
+        }
+
+        if (min_p > 0.0) {
+            llama_sampler_chain_add(chain, llama_sampler_init_min_p(static_cast<float>(min_p), 1));
+        }
+
         llama_sampler_chain_add(chain, llama_sampler_init_temp(static_cast<float>(temp)));
         llama_sampler_chain_add(chain, llama_sampler_init_dist(static_cast<uint32_t>(seed)));
     } else {
+        // Greedy always picks argmax: top_k/top_p/min_p (with min_keep >= 1)
+        // never change the maximum token, so omitting them avoids a full-vocab
+        // partial sort and two softmaxes on every token.
         llama_sampler_chain_add(chain, llama_sampler_init_greedy());
     }
+
+    const bool pure_greedy = (temp <= 0.0 && !has_penalties);
 
     // The model term is captured on the resource because the grammar sampler
     // holds the raw `const llama_vocab*` from model->vocab() for its whole
     // lifetime. See the comment on LlamaSampler in llama_nif.h.
-    return fine::Ok(fine::make_resource<LlamaSampler>(chain, std::move(model)));
+    return fine::Ok(fine::make_resource<LlamaSampler>(
+        chain, grammar, std::move(model), pure_greedy,
+        static_cast<float>(temp), static_cast<uint32_t>(seed)));
 }
 // Dirty: compiles GBNF eagerly. Measured 190 µs on a 245-rule schema (1.4 µs
 // without a grammar) and linear in rule count, so it crosses the 1 ms
 // normal-scheduler budget at ~1.3k rules — and it runs per request inside
 // Server.handle_call/3.
 LLAMA_NIF(sampler_init, ERL_NIF_DIRTY_JOB_CPU_BOUND);
+
+fine::ResourcePtr<LlamaSampler> sampler_clone(
+    ErlNifEnv* env, fine::ResourcePtr<LlamaSampler> src) {
+    llama_sampler* chain_copy = src->sampler ? llama_sampler_clone(src->sampler) : nullptr;
+    llama_sampler* grammar_copy = src->grammar ? llama_sampler_clone(src->grammar) : nullptr;
+    return fine::make_resource<LlamaSampler>(
+        chain_copy, grammar_copy, src->model, src->pure_greedy, src->temp, src->seed);
+}
+LLAMA_NIF(sampler_clone, 0);
 
 // Validate-only grammar entry point.
 //
@@ -1537,13 +1598,13 @@ grammar_validate(
 LLAMA_NIF(grammar_validate, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
 fine::Ok<> sampler_accept(ErlNifEnv* env, fine::ResourcePtr<LlamaSampler> sampler, int64_t token) {
-    llama_sampler_accept(sampler->sampler, static_cast<llama_token>(token));
+    sampler->accept(static_cast<llama_token>(token));
     return fine::Ok();
 }
 LLAMA_NIF(sampler_accept, 0);
 
 fine::Ok<> sampler_reset(ErlNifEnv* env, fine::ResourcePtr<LlamaSampler> sampler) {
-    llama_sampler_reset(sampler->sampler);
+    sampler->reset();
     return fine::Ok();
 }
 // Dirty: llama_sampler_reset re-parses the entire grammar from scratch
@@ -1560,7 +1621,7 @@ LLAMA_NIF(sampler_reset, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 int64_t sampler_sample(ErlNifEnv* env, fine::ResourcePtr<LlamaSampler> sampler,
                        fine::ResourcePtr<LlamaContext> ctx) {
     check_logits_idx(env, *ctx, -1);
-    return llama_sampler_sample(sampler->sampler, ctx->ctx, -1);
+    return sampler->sample(ctx->ctx, -1);
 }
 LLAMA_NIF(sampler_sample, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
@@ -1963,9 +2024,9 @@ decode_batch(
     for (int i = 0; i < n; i++) {
         auto& [seq_id, token_id, pos] = entries[i];
 
-        llama_sampler_reset(sampler->sampler);
-        // llama_sampler_sample() already accepts the token internally.
-        llama_token new_token = llama_sampler_sample(sampler->sampler, ctx->ctx, i);
+        sampler->reset();
+        // LlamaSampler::sample() already accepts the token internally.
+        llama_token new_token = sampler->sample(ctx->ctx, i);
 
         // Detokenize
         std::string piece;
@@ -2076,7 +2137,7 @@ static int bes_decode_range(
     const llama_vocab* vocab,
     const std::vector<std::tuple<int64_t, int64_t, int64_t, bool>>& entries,
     size_t begin, size_t end,
-    const std::vector<std::pair<int64_t, llama_sampler*>>& samplers,
+    const std::vector<LlamaSampler*>& smpl_by_seq,
     const std::vector<int64_t>& purgeable,
     size_t& purge_idx,
     std::vector<int64_t>& purged,
@@ -2086,26 +2147,37 @@ static int bes_decode_range(
     TokenBatch& batch,
     std::string& err)
 {
-    // Skip entries whose sequence already failed this call — decoding past a
-    // failed (missing) position would leave a hole in that sequence's KV.
+    const bool has_failed = !failed.empty();
     std::vector<size_t> idxs;
-    idxs.reserve(end - begin);
-    for (size_t i = begin; i < end; i++) {
-        int64_t seq_id = std::get<2>(entries[i]);
-        if (std::find(failed.begin(), failed.end(), seq_id) == failed.end()) {
-            idxs.push_back(i);
+    size_t n = 0;
+
+    if (!has_failed) {
+        n = end - begin;
+    } else {
+        // Skip entries whose sequence already failed this call — decoding past a
+        // failed (missing) position would leave a hole in that sequence's KV.
+        idxs.reserve(end - begin);
+        for (size_t i = begin; i < end; i++) {
+            int64_t seq_id = std::get<2>(entries[i]);
+            if (std::find(failed.begin(), failed.end(), seq_id) == failed.end()) {
+                idxs.push_back(i);
+            }
         }
+        n = idxs.size();
     }
 
-    size_t n = idxs.size();
     if (n == 0) {
         return 0;
     }
 
+    auto entry_at = [&](size_t i) -> const std::tuple<int64_t, int64_t, int64_t, bool>& {
+        return entries[has_failed ? idxs[i] : begin + i];
+    };
+
     batch.clear();
 
     for (size_t i = 0; i < n; i++) {
-        const auto& [token_id, pos, seq_id, logits] = entries[idxs[i]];
+        const auto& [token_id, pos, seq_id, logits] = entry_at(i);
         if (auto e = batch.add(static_cast<llama_token>(token_id), static_cast<llama_pos>(pos),
                                static_cast<llama_seq_id>(seq_id), logits)) {
             err = std::move(*e);
@@ -2126,26 +2198,24 @@ static int bes_decode_range(
     if (ret == 0) {
         // Sample now: these logits belong to THIS decode call and the next
         // sub-decode would overwrite them.
+        char buf[1024];
         for (size_t i = 0; i < n; i++) {
-            const auto& [token_id, pos, seq_id, logits] = entries[idxs[i]];
+            const auto& [token_id, pos, seq_id, logits] = entry_at(i);
             if (!logits) continue;
 
-            llama_sampler* smpl = nullptr;
-            for (const auto& [sid, s] : samplers) {
-                if (sid == seq_id) { smpl = s; break; }
-            }
+            LlamaSampler* smpl =
+                (seq_id >= 0 && static_cast<size_t>(seq_id) < smpl_by_seq.size())
+                    ? smpl_by_seq[static_cast<size_t>(seq_id)]
+                    : nullptr;
             if (!smpl) continue; // logits-only entry, nothing to sample
 
-            // llama_sampler_sample() already accepts the selected token —
-            // calling llama_sampler_accept() again would double-advance
-            // grammar state.
-            llama_token new_token =
-                llama_sampler_sample(smpl, lctx.ctx, static_cast<int32_t>(i));
+            // LlamaSampler::sample() already accepts the selected token —
+            // calling accept() again would double-advance grammar state.
+            llama_token new_token = smpl->sample(lctx.ctx, static_cast<int32_t>(i));
             bool is_eog = llama_vocab_is_eog(vocab, new_token);
 
             std::string piece;
             if (!is_eog) {
-                char buf[1024];
                 int pn = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, false);
                 if (pn < 0) {
                     std::vector<char> large_buf(-pn);
@@ -2166,7 +2236,7 @@ static int bes_decode_range(
     if (ret == 1 && n == 1) {
         // A single token still can't fit: this sequence is out of KV budget.
         // Fail it and let the rest of the batch proceed.
-        failed.push_back(std::get<2>(entries[idxs[0]]));
+        failed.push_back(std::get<2>(entry_at(0)));
         return 0;
     }
 
@@ -2175,11 +2245,11 @@ static int bes_decode_range(
         // and per-seq entries stay in position order across the halves.
         n_splits++;
         size_t mid = begin + (end - begin) / 2;
-        int rc = bes_decode_range(lctx, vocab, entries, begin, mid, samplers,
+        int rc = bes_decode_range(lctx, vocab, entries, begin, mid, smpl_by_seq,
                                   purgeable, purge_idx, purged, n_splits,
                                   failed, results, batch, err);
         if (rc != 0) return rc;
-        return bes_decode_range(lctx, vocab, entries, mid, end, samplers,
+        return bes_decode_range(lctx, vocab, entries, mid, end, smpl_by_seq,
                                 purgeable, purge_idx, purged, n_splits,
                                 failed, results, batch, err);
     }
@@ -2210,14 +2280,18 @@ batch_eval_sample(
 
     const auto* vocab = ctx->model->vocab();
 
-    // The ResourcePtr arguments keep the samplers alive for the whole call.
-    std::vector<std::pair<int64_t, llama_sampler*>> smpls;
-    smpls.reserve(samplers.size());
+    // Direct O(1) lookup by seq_id. The ResourcePtr arguments keep the samplers
+    // alive for the whole call.
+    const size_t n_seq_max = static_cast<size_t>(llama_n_seq_max(ctx->ctx));
+    std::vector<LlamaSampler*> smpl_by_seq(n_seq_max, nullptr);
     for (auto& [sid, s] : samplers) {
-        smpls.emplace_back(sid, s->sampler);
+        if (sid >= 0 && static_cast<size_t>(sid) < n_seq_max) {
+            smpl_by_seq[static_cast<size_t>(sid)] = s.get();
+        }
     }
 
     std::vector<std::tuple<int64_t, int64_t, std::string, bool>> results;
+    results.reserve(samplers.size());
     std::vector<int64_t> purged;
     std::vector<int64_t> failed;
     int64_t n_splits = 0;
@@ -2239,7 +2313,7 @@ batch_eval_sample(
     std::string err;
 
     int rc = bes_decode_range(*ctx, vocab, entries, 0, entries.size(),
-                              smpls, purgeable_seq_ids, purge_idx, purged,
+                              smpl_by_seq, purgeable_seq_ids, purge_idx, purged,
                               n_splits, failed, results, batch, err);
 
     if (rc != 0) {
@@ -2270,7 +2344,7 @@ int64_t sampler_sample_at(
     int64_t idx)
 {
     check_logits_idx(env, *ctx, idx);
-    return llama_sampler_sample(sampler->sampler, ctx->ctx, static_cast<int32_t>(idx));
+    return sampler->sample(ctx->ctx, static_cast<int32_t>(idx));
 }
 LLAMA_NIF(sampler_sample_at, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
@@ -2354,6 +2428,124 @@ state_seq_set_data(ErlNifEnv* env, fine::ResourcePtr<LlamaContext> ctx,
     return fine::Ok(static_cast<int64_t>(read));
 }
 LLAMA_NIF(state_seq_set_data, ERL_NIF_DIRTY_JOB_CPU_BOUND);
+
+// Extended sequence state save/restore with flags (e.g.
+// LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY = 1 for compact hybrid/SWA context
+// checkpoints).
+int64_t state_seq_get_size_ext(ErlNifEnv* env, fine::ResourcePtr<LlamaContext> ctx,
+                               int64_t seq_id, int64_t flags) {
+    check_seq_id(env, ctx->ctx, seq_id);
+    return static_cast<int64_t>(
+        llama_state_seq_get_size_ext(ctx->ctx, static_cast<llama_seq_id>(seq_id),
+                                     static_cast<llama_state_seq_flags>(flags)));
+}
+LLAMA_NIF(state_seq_get_size_ext, 0);
+
+std::variant<fine::Ok<fine::Term>, fine::Error<std::string>>
+state_seq_get_data_ext(ErlNifEnv* env, fine::ResourcePtr<LlamaContext> ctx,
+                       int64_t seq_id, int64_t flags) {
+    check_seq_id(env, ctx->ctx, seq_id);
+    const auto fl = static_cast<llama_state_seq_flags>(flags);
+    size_t size = llama_state_seq_get_size_ext(ctx->ctx, static_cast<llama_seq_id>(seq_id), fl);
+    if (size == 0) {
+        return fine::Error(std::string("sequence has no state"));
+    }
+
+    ERL_NIF_TERM bin;
+    unsigned char* data = enif_make_new_binary(env, size, &bin);
+    size_t written = llama_state_seq_get_data_ext(
+        ctx->ctx, data, size, static_cast<llama_seq_id>(seq_id), fl);
+
+    if (written != size) {
+        return fine::Error(std::string("state serialization size mismatch"));
+    }
+
+    return fine::Ok(fine::Term(bin));
+}
+LLAMA_NIF(state_seq_get_data_ext, ERL_NIF_DIRTY_JOB_CPU_BOUND);
+
+std::variant<fine::Ok<int64_t>, fine::Error<fine::Atom>>
+state_seq_set_data_ext(ErlNifEnv* env, fine::ResourcePtr<LlamaContext> ctx,
+                       fine::Term state_bin, int64_t dest_seq_id, int64_t flags) {
+    if (!valid_seq_id(ctx->ctx, dest_seq_id)) {
+        return fine::Error(atoms::invalid_seq_id);
+    }
+
+    ErlNifBinary bin;
+    if (!enif_inspect_binary(env, state_bin, &bin)) {
+        return fine::Error(atoms::invalid_state);
+    }
+
+    constexpr size_t kMinStateBytes = sizeof(uint32_t) + sizeof(llama_seq_id);
+    if (bin.size < kMinStateBytes) {
+        return fine::Error(atoms::invalid_state);
+    }
+
+    size_t read = llama_state_seq_set_data_ext(
+        ctx->ctx, bin.data, bin.size, static_cast<llama_seq_id>(dest_seq_id),
+        static_cast<llama_state_seq_flags>(flags));
+
+    if (read == 0) {
+        return fine::Error(atoms::invalid_state);
+    }
+
+    return fine::Ok(static_cast<int64_t>(read));
+}
+LLAMA_NIF(state_seq_set_data_ext, ERL_NIF_DIRTY_JOB_CPU_BOUND);
+
+// Disk-backed sequence KV state save/load for cross-restart prefix persistence.
+std::variant<fine::Ok<int64_t>, fine::Error<std::string>>
+state_seq_save_file(ErlNifEnv* env, fine::ResourcePtr<LlamaContext> ctx,
+                    std::string filepath, int64_t seq_id,
+                    std::vector<int64_t> token_ids) {
+    if (!valid_seq_id(ctx->ctx, seq_id)) {
+        return fine::Error(invalid_seq_id_message(ctx->ctx, seq_id));
+    }
+
+    std::vector<llama_token> tokens;
+    tokens.reserve(token_ids.size());
+    for (int64_t t : token_ids) tokens.push_back(static_cast<llama_token>(t));
+
+    size_t written = llama_state_seq_save_file(
+        ctx->ctx, filepath.c_str(), static_cast<llama_seq_id>(seq_id),
+        tokens.data(), tokens.size());
+
+    if (written == 0) {
+        return fine::Error(std::string("failed to save sequence state to file: " + filepath));
+    }
+
+    return fine::Ok(static_cast<int64_t>(written));
+}
+LLAMA_NIF(state_seq_save_file, ERL_NIF_DIRTY_JOB_IO_BOUND);
+
+std::variant<fine::Ok<fine::Term, int64_t>, fine::Error<std::string>>
+state_seq_load_file(ErlNifEnv* env, fine::ResourcePtr<LlamaContext> ctx,
+                    std::string filepath, int64_t dest_seq_id,
+                    int64_t max_tokens) {
+    if (!valid_seq_id(ctx->ctx, dest_seq_id)) {
+        return fine::Error(invalid_seq_id_message(ctx->ctx, dest_seq_id));
+    }
+    if (max_tokens <= 0) {
+        max_tokens = llama_n_ctx(ctx->ctx);
+    }
+
+    std::vector<llama_token> tokens(static_cast<size_t>(max_tokens));
+    size_t token_count = 0;
+    size_t read = llama_state_seq_load_file(
+        ctx->ctx, filepath.c_str(), static_cast<llama_seq_id>(dest_seq_id),
+        tokens.data(), tokens.size(), &token_count);
+
+    if (read == 0) {
+        return fine::Error(std::string("failed to load sequence state from file: " + filepath));
+    }
+
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    for (size_t i = token_count; i > 0; --i) {
+        list = enif_make_list_cell(env, enif_make_int(env, tokens[i - 1]), list);
+    }
+    return fine::Ok(fine::Term(list), static_cast<int64_t>(read));
+}
+LLAMA_NIF(state_seq_load_file, ERL_NIF_DIRTY_JOB_IO_BOUND);
 
 // --- Chat template ---
 
@@ -2739,11 +2931,16 @@ chat_session_parse(ErlNifEnv* env, fine::ResourcePtr<LlamaChatSession> session, 
         common_chat_msg parsed;
         if (final) {
             parsed = common_chat_parse(s.input, false, s.parser_params);
+            s.last_parsed_len = s.input.size();
         } else {
             const size_t complete = utf8_complete_prefix(s.input.text);
+            if (complete == s.last_parsed_len) {
+                return fine::Ok(std::string("{\"diffs\":[]}"));
+            }
             parsed = complete == s.input.size()
                 ? common_chat_parse(s.input, true, s.parser_params)
                 : common_chat_parse(s.input.substr(0, complete), true, s.parser_params);
+            s.last_parsed_len = complete;
         }
 
         common_json diffs = common_json::array();
@@ -2780,46 +2977,182 @@ chat_session_parse(ErlNifEnv* env, fine::ResourcePtr<LlamaChatSession> session, 
 // Dirty: re-parses the whole reply, so its cost grows with the reply.
 LLAMA_NIF(chat_session_parse, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
-// --- Speculative decoding (MTP, DFlash, DSpark) ---
+// Fused streaming append + partial parse returning native Erlang terms directly
+// (no JSON encode/decode round-trip per token, one NIF transition instead of
+// two, and skips re-parsing when an incomplete UTF-8 sequence holds back bytes).
+// Returns {:ok, stopped?, diffs} where diffs is a list of
+// {:content, bin} | {:reasoning_content, bin} | {:tool_call, %{index, id, name, arguments}}.
+std::variant<fine::Ok<bool, fine::Term>, fine::Error<std::string>>
+chat_session_push_and_parse(ErlNifEnv* env, fine::ResourcePtr<LlamaChatSession> session,
+                            std::vector<int64_t> tokens) {
+    auto& s = *session;
+    try {
+        if (!s.stopped) {
+            const auto* vocab = s.model->vocab();
+            const size_t before = s.input.size();
+            for (const auto tok : tokens) {
+                const auto id = static_cast<llama_token>(tok);
+                if (id < 0 || id >= llama_vocab_n_tokens(vocab)) {
+                    throw std::invalid_argument("token id out of range");
+                }
+                s.input.append(common_token_to_piece(vocab, id, s.preserved_tokens.count(id) > 0), id);
+            }
+            for (const auto& stop : s.stops) {
+                if (stop.empty()) continue;
+                const size_t from = before >= stop.size() - 1 ? before - (stop.size() - 1) : 0;
+                const size_t pos = s.input.text.find(stop, from);
+                if (pos != std::string::npos) {
+                    s.input.truncate(pos);
+                    s.stopped = true;
+                }
+            }
+        }
 
-std::variant<fine::Ok<fine::ResourcePtr<LlamaSpeculative>>, fine::Error<std::string>>
-speculative_init(
-    ErlNifEnv* env,
+        if (s.stopped) {
+            return fine::Ok(true, fine::Term(enif_make_list(env, 0)));
+        }
+
+        const size_t complete = utf8_complete_prefix(s.input.text);
+        if (complete == s.last_parsed_len) {
+            return fine::Ok(false, fine::Term(enif_make_list(env, 0)));
+        }
+
+        common_chat_msg parsed = complete == s.input.size()
+            ? common_chat_parse(s.input, true, s.parser_params)
+            : common_chat_parse(s.input.substr(0, complete), true, s.parser_params);
+        s.last_parsed_len = complete;
+
+        std::vector<ERL_NIF_TERM> diff_terms;
+        if (!parsed.empty()) {
+            parsed.set_tool_call_ids(s.tool_call_ids, [] { return "call_" + random_tool_call_suffix(); });
+            const auto diffs = common_chat_msg_diff::compute_diffs(s.msg, parsed);
+            diff_terms.reserve(diffs.size());
+            const ERL_NIF_TERM a_content   = enif_make_atom(env, "content");
+            const ERL_NIF_TERM a_reasoning = enif_make_atom(env, "reasoning_content");
+            const ERL_NIF_TERM a_tool_call = enif_make_atom(env, "tool_call");
+            ERL_NIF_TERM tc_keys[4] = {
+                enif_make_atom(env, "index"),
+                enif_make_atom(env, "id"),
+                enif_make_atom(env, "name"),
+                enif_make_atom(env, "arguments"),
+            };
+            for (const auto& d : diffs) {
+                if (!d.reasoning_content_delta.empty()) {
+                    diff_terms.push_back(enif_make_tuple2(env, a_reasoning,
+                        make_binary_term(env, d.reasoning_content_delta.data(), d.reasoning_content_delta.size())));
+                }
+                if (!d.content_delta.empty()) {
+                    diff_terms.push_back(enif_make_tuple2(env, a_content,
+                        make_binary_term(env, d.content_delta.data(), d.content_delta.size())));
+                }
+                if (d.tool_call_index != std::string::npos) {
+                    ERL_NIF_TERM tc_vals[4] = {
+                        enif_make_uint64(env, static_cast<uint64_t>(d.tool_call_index)),
+                        make_binary_term(env, d.tool_call_delta.id.data(), d.tool_call_delta.id.size()),
+                        make_binary_term(env, d.tool_call_delta.name.data(), d.tool_call_delta.name.size()),
+                        make_binary_term(env, d.tool_call_delta.arguments.data(), d.tool_call_delta.arguments.size()),
+                    };
+                    ERL_NIF_TERM tc_map;
+                    enif_make_map_from_arrays(env, tc_keys, tc_vals, 4, &tc_map);
+                    diff_terms.push_back(enif_make_tuple2(env, a_tool_call, tc_map));
+                }
+            }
+            s.msg = std::move(parsed);
+        }
+
+        ERL_NIF_TERM list = enif_make_list_from_array(
+            env, diff_terms.data(), static_cast<unsigned>(diff_terms.size()));
+        return fine::Ok(false, fine::Term(list));
+    } catch (const std::exception& e) {
+        return fine::Error(std::string(e.what()));
+    }
+}
+LLAMA_NIF(chat_session_push_and_parse, ERL_NIF_DIRTY_JOB_CPU_BOUND);
+
+// --- Speculative decoding (MTP, DFlash, DSpark, EAGLE-3, draft-simple, n-gram) ---
+
+static std::optional<common_speculative_type> parse_speculative_type(const std::string& name) {
+    if (name == "mtp")            return COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    if (name == "dflash")         return COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+    if (name == "dspark")         return COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    if (name == "dflash2")        return COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    if (name == "lilicorr")       return COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+    if (name == "draft_simple")   return COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+    if (name == "eagle3")         return COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3;
+    if (name == "ngram_simple")   return COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
+    if (name == "ngram_map_k")    return COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K;
+    if (name == "ngram_map_k4v")  return COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
+    if (name == "ngram_mod")      return COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+    if (name == "ngram_cache")    return COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+    return std::nullopt;
+}
+
+static bool spec_type_needs_draft_ctx(common_speculative_type t) {
+    switch (t) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool spec_type_is_dflash_family(common_speculative_type t) {
+    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+}
+
+static std::variant<fine::Ok<fine::ResourcePtr<LlamaSpeculative>>, fine::Error<std::string>>
+speculative_init_impl(
     fine::ResourcePtr<LlamaContext> ctx_tgt,
-    fine::ResourcePtr<LlamaContext> ctx_dft,
+    std::optional<fine::ResourcePtr<LlamaContext>> ctx_dft,
     int64_t n_draft,
-    fine::Atom type)
+    int64_t n_seq,
+    const std::vector<fine::Atom>& type_atoms)
 {
     if (n_draft <= 0) {
         return fine::Error(std::string("n_draft must be > 0"));
     }
-    if (ctx_tgt->pooled_embeddings || ctx_dft->pooled_embeddings) {
+    if (n_seq <= 0 || n_seq > static_cast<int64_t>(llama_n_seq_max(ctx_tgt->ctx))) {
+        return fine::Error(std::string("n_seq must be in 1..n_seq_max"));
+    }
+    if (type_atoms.empty()) {
+        return fine::Error(std::string("speculative types cannot be empty"));
+    }
+    if (ctx_tgt->pooled_embeddings || (ctx_dft && (*ctx_dft)->pooled_embeddings)) {
         return fine::Error(kNoLogitsMessage);
     }
 
-    common_speculative_type spec_type;
-    const std::string type_name = type.to_string();
-    if (type_name == "mtp") {
-        spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
-    } else if (type_name == "dflash") {
-        spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
-    } else if (type_name == "dspark") {
-        spec_type = COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
-    } else {
-        return fine::Error("unknown speculative type :" + type_name);
+    std::vector<common_speculative_type> spec_types;
+    spec_types.reserve(type_atoms.size());
+    bool needs_dft = false;
+    bool has_dflash = false;
+    for (const auto& atom : type_atoms) {
+        const std::string name = atom.to_string();
+        auto parsed = parse_speculative_type(name);
+        if (!parsed) {
+            return fine::Error("unknown speculative type :" + name);
+        }
+        needs_dft = needs_dft || spec_type_needs_draft_ctx(*parsed);
+        has_dflash = has_dflash || spec_type_is_dflash_family(*parsed);
+        spec_types.push_back(*parsed);
+    }
+
+    if (needs_dft && !ctx_dft) {
+        return fine::Error(std::string("draft context is required for draft-based speculative types"));
     }
 
     const llama_model* model_tgt = llama_get_model(ctx_tgt->ctx);
-    const llama_model* model_dft = llama_get_model(ctx_dft->ctx);
 
-    // The DFlash/DSpark constructor GGML_ASSERTs that the draft names the
-    // target layers it reads, and it reads them by index from the target: a
-    // draft that is not a DFlash checkpoint, or one trained for a different
-    // target, aborts the VM instead of failing. Check both here. An id is the
-    // input of that layer, so n_layer itself (the final norm's input, which
-    // the Inkling 2 DFlash2 drafter reads) is valid, as in
-    // llama_context::set_embeddings_layer_inp.
-    if (spec_type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+    if (has_dflash && ctx_dft) {
+        const llama_model* model_dft = llama_get_model((*ctx_dft)->ctx);
         const uint32_t n_ids = llama_model_target_layer_ids_n(model_dft);
         if (n_ids == 0) {
             return fine::Error(std::string(
@@ -2841,32 +3174,29 @@ speculative_init(
     }
 
     // Probe partial-rollback support on the target context BEFORE
-    // common_speculative_init. Two reasons:
-    //   1. common_context_can_seq_rm clears the context's KV memory as a
-    //      side effect (see common.h:904).
-    //   2. common_speculative_init's MTP impl calls
-    //      llama_set_embeddings_pre_norm(ctx_tgt, true) in its constructor,
-    //      and the DFlash impl turns on the target-layer extraction there.
-    //      Probing afterwards would clobber those flags and the draft would
-    //      see garbage hidden states (MTP acceptance drops to ~5%).
-    // Dense attention-only models report PART → partial seq_rm is native.
-    // A hybrid target (Qwen 3.6/3.8: GDN layers beside attention) reports RS
-    // when it was created with n_rs_seq > 0 — it keeps that many recurrent
-    // snapshots and rolls back natively up to that depth, which is how
-    // upstream's server runs it (n_rs_seq = n_draft) — and FULL without them,
-    // which costs a state save every iteration plus a restore and re-decode on
-    // every partial accept. needs_ckpt is settled below, once n_draft is.
+    // common_speculative_init (clears KV as a side effect and would clobber
+    // hidden-state flags set by common_speculative_init).
     const auto rm_type_tgt = common_context_can_seq_rm(ctx_tgt->ctx);
 
     common_params_speculative params;
-    params.types        = { spec_type };
-    params.draft.n_max  = static_cast<int32_t>(n_draft);
+    params.types         = std::move(spec_types);
+    params.draft.n_max   = static_cast<int32_t>(n_draft);
     params.draft.ctx_tgt = ctx_tgt->ctx;
-    params.draft.ctx_dft = ctx_dft->ctx;
+    params.draft.ctx_dft = ctx_dft ? (*ctx_dft)->ctx : nullptr;
+
+    // Configure n-gram drafters from n_draft so small n_draft values work cleanly.
+    params.ngram_simple.size_n = 4;
+    params.ngram_simple.size_m = static_cast<uint16_t>(std::min<int64_t>(n_draft, 64));
+    params.ngram_map_k.size_n  = 4;
+    params.ngram_map_k.size_m  = static_cast<uint16_t>(std::min<int64_t>(n_draft, 64));
+    params.ngram_map_k4v.size_n = 4;
+    params.ngram_map_k4v.size_m = static_cast<uint16_t>(std::min<int64_t>(n_draft, 64));
+    params.ngram_mod.n_max     = static_cast<int32_t>(n_draft);
+    params.ngram_mod.n_min     = static_cast<int32_t>(std::min<int64_t>(n_draft, 4));
 
     common_speculative* spec = nullptr;
     try {
-        spec = common_speculative_init(params, /*n_seq=*/1);
+        spec = common_speculative_init(params, static_cast<uint32_t>(n_seq));
     } catch (const std::exception& e) {
         return fine::Error(std::string("common_speculative_init threw: ") + e.what());
     }
@@ -2884,24 +3214,343 @@ speculative_init(
         n_draft = n_max;
     }
 
-    // Snapshots cover a verify batch of up to n_rs_seq + 1 tokens, i.e. a draft
-    // of up to n_rs_seq; past that the RS path is not guaranteed and the loop
-    // falls back to checkpoints, like upstream's server.
     const bool needs_ckpt =
         rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
         (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
          static_cast<uint32_t>(n_draft) > llama_n_rs_seq(ctx_tgt->ctx));
+    const bool can_partial_rm = (rm_type_tgt == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
 
     auto res = fine::make_resource<LlamaSpeculative>(
         spec, std::move(ctx_tgt), std::move(ctx_dft),
-        static_cast<uint32_t>(n_draft), needs_ckpt);
+        static_cast<uint32_t>(n_draft), static_cast<uint32_t>(n_seq),
+        needs_ckpt, can_partial_rm);
     static std::once_flag exit_hook_once;
     arm_exit_hook(exit_hook_once);
     return fine::Ok(std::move(res));
 }
-// Dirty: common_speculative_init probes the contexts (KV clear + setup work)
-// and can block well past the normal-scheduler budget.
+
+std::variant<fine::Ok<fine::ResourcePtr<LlamaSpeculative>>, fine::Error<std::string>>
+speculative_init(
+    ErlNifEnv* env,
+    fine::ResourcePtr<LlamaContext> ctx_tgt,
+    fine::ResourcePtr<LlamaContext> ctx_dft,
+    int64_t n_draft,
+    fine::Atom type)
+{
+    return speculative_init_impl(std::move(ctx_tgt), std::move(ctx_dft), n_draft, 1, {type});
+}
 LLAMA_NIF(speculative_init, ERL_NIF_DIRTY_JOB_CPU_BOUND);
+
+std::variant<fine::Ok<fine::ResourcePtr<LlamaSpeculative>>, fine::Error<std::string>>
+speculative_init_ex(
+    ErlNifEnv* env,
+    fine::ResourcePtr<LlamaContext> ctx_tgt,
+    std::optional<fine::ResourcePtr<LlamaContext>> ctx_dft,
+    int64_t n_draft,
+    int64_t n_seq,
+    std::vector<fine::Atom> types)
+{
+    return speculative_init_impl(std::move(ctx_tgt), std::move(ctx_dft), n_draft, n_seq, types);
+}
+LLAMA_NIF(speculative_init_ex, ERL_NIF_DIRTY_JOB_CPU_BOUND);
+
+// Primes a sequence's speculative prompt history (for multi-seq Server
+// self-speculation). Bounded by valid_seq_id.
+std::variant<fine::Ok<>, fine::Error<fine::Atom>>
+speculative_seq_begin(
+    ErlNifEnv* env,
+    fine::ResourcePtr<LlamaSpeculative> spec_res,
+    int64_t seq_id,
+    std::vector<int64_t> token_ids)
+{
+    if (!valid_seq_id(spec_res->ctx_tgt->ctx, seq_id) ||
+        static_cast<uint32_t>(seq_id) >= spec_res->n_seq) {
+        return fine::Error(atoms::invalid_seq_id);
+    }
+    auto& prompt = spec_res->seq_prompts[static_cast<size_t>(seq_id)];
+    prompt.clear();
+    prompt.reserve(token_ids.size() + 64);
+    for (int64_t t : token_ids) {
+        prompt.push_back(static_cast<llama_token>(t));
+    }
+    common_speculative_begin(spec_res->spec, static_cast<llama_seq_id>(seq_id), prompt);
+    return fine::Ok();
+}
+LLAMA_NIF(speculative_seq_begin, 0);
+
+// Fused continuous-batch forward pass + zero-draft speculative verification for
+// LlamaCppEx.Server.
+//
+// `entries`: regular prefill / non-spec decode entries {token, pos, seq_id, logits}.
+// `spec_slots`: generating slots eligible for speculation:
+//   {seq_id, pending_token, pos, remaining_max_tokens}.
+//
+// Each spec slot drafts up to min(n_draft, remaining - 1) tokens via
+// common_speculative_draft, packs them into the SAME batch as `entries`, runs
+// one decode_tracked, verifies all drafted positions, rolls back unaccepted KV
+// tails via llama_memory_seq_rm, and returns all accepted tokens in order.
+// Under KV pressure after exhausting purgeable idle slots, falls back cleanly
+// to non-speculative 1-token decode via bes_decode_range.
+std::variant<
+    fine::Ok<std::vector<std::tuple<int64_t, int64_t, std::string, bool>>,
+             std::vector<int64_t>,
+             int64_t,
+             std::vector<int64_t>>,
+    fine::Error<std::string>
+>
+batch_eval_sample_spec(
+    ErlNifEnv* env,
+    fine::ResourcePtr<LlamaContext> ctx,
+    fine::ResourcePtr<LlamaSpeculative> spec_res,
+    std::vector<std::tuple<int64_t, int64_t, int64_t, bool>> entries,
+    std::vector<std::tuple<int64_t, int64_t, int64_t, int64_t>> spec_slots,
+    std::vector<std::tuple<int64_t, fine::ResourcePtr<LlamaSampler>>> samplers,
+    std::vector<int64_t> purgeable_seq_ids)
+{
+    if (entries.empty() && spec_slots.empty()) {
+        return fine::Error(std::string("empty entries list"));
+    }
+    if (ctx->pooled_embeddings) {
+        return fine::Error(kNoLogitsMessage);
+    }
+
+    for (int64_t seq_id : purgeable_seq_ids) {
+        if (!valid_seq_id(ctx->ctx, seq_id)) {
+            return fine::Error(invalid_seq_id_message(ctx->ctx, seq_id));
+        }
+    }
+    for (const auto& [seq_id, tok, pos, rem] : spec_slots) {
+        if (!valid_seq_id(ctx->ctx, seq_id) ||
+            static_cast<uint32_t>(seq_id) >= spec_res->n_seq) {
+            return fine::Error(invalid_seq_id_message(ctx->ctx, seq_id));
+        }
+    }
+
+    const auto* vocab = ctx->model->vocab();
+    const size_t n_seq_max = static_cast<size_t>(llama_n_seq_max(ctx->ctx));
+    std::vector<LlamaSampler*> smpl_by_seq(n_seq_max, nullptr);
+    for (auto& [sid, s] : samplers) {
+        if (sid >= 0 && static_cast<size_t>(sid) < n_seq_max) {
+            smpl_by_seq[static_cast<size_t>(sid)] = s.get();
+        }
+    }
+
+    std::vector<std::tuple<int64_t, int64_t, std::string, bool>> results;
+    std::vector<int64_t> purged;
+    std::vector<int64_t> failed;
+    int64_t n_splits = 0;
+    size_t purge_idx = 0;
+    TokenBatch& batch = ctx->fresh_batch();
+    std::string err;
+
+    // Fast fallback when there are no speculative slots this tick.
+    if (spec_slots.empty()) {
+        int rc = bes_decode_range(*ctx, vocab, entries, 0, entries.size(),
+                                  smpl_by_seq, purgeable_seq_ids, purge_idx, purged,
+                                  n_splits, failed, results, batch, err);
+        if (rc != 0) {
+            return fine::Error(decode_error("batch_eval_sample_spec", rc, err));
+        }
+        return fine::Ok(std::move(results), std::move(purged), n_splits, std::move(failed));
+    }
+
+    auto& sp = *spec_res;
+    const size_t n_slots = spec_slots.size();
+    std::vector<std::vector<llama_token>> drafts_per_slot(n_slots);
+    const int32_t n_batch_cap = batch.n_batch();
+    int32_t budget_left = n_batch_cap - static_cast<int32_t>(entries.size()) - static_cast<int32_t>(n_slots);
+    const int32_t max_draft_each =
+        (budget_left > 0 && n_slots > 0)
+            ? std::min<int32_t>(static_cast<int32_t>(sp.n_draft),
+                                budget_left / static_cast<int32_t>(n_slots))
+            : 0;
+
+    // 1. Draft for every eligible spec slot in one common_speculative_draft call.
+    bool any_drafting = false;
+    if (max_draft_each > 0) {
+        for (size_t s = 0; s < n_slots; s++) {
+            const auto& [seq_id, pending_tok, pos, remaining] = spec_slots[s];
+            const int32_t limit = std::min<int32_t>(max_draft_each, static_cast<int32_t>(remaining) - 1);
+            if (limit <= 0) continue;
+            auto& dp = common_speculative_get_draft_params(sp.spec, static_cast<llama_seq_id>(seq_id));
+            dp.drafting = true;
+            dp.n_max    = limit;
+            dp.pos0     = static_cast<llama_pos>(pos);
+            dp.id_last  = static_cast<llama_token>(pending_tok);
+            dp.prompt   = &sp.seq_prompts[static_cast<size_t>(seq_id)];
+            dp.result   = &drafts_per_slot[s];
+            if (auto* smpl = smpl_by_seq[static_cast<size_t>(seq_id)]) {
+                dp.temp = smpl->temp;
+                dp.seed = smpl->seed;
+            }
+            any_drafting = true;
+        }
+        if (any_drafting) {
+            common_speculative_draft(sp.spec);
+        }
+    }
+
+    // 2. Pack regular entries + [pending_tok, drafts...] for each spec slot.
+    batch.clear();
+    for (const auto& [token_id, pos, seq_id, logits] : entries) {
+        if (auto e = batch.add(static_cast<llama_token>(token_id), static_cast<llama_pos>(pos),
+                               static_cast<llama_seq_id>(seq_id), logits)) {
+            return fine::Error(decode_error("batch_eval_sample_spec", -1, *e));
+        }
+    }
+
+    struct SpecSpan {
+        size_t batch_start;
+        size_t n_verify;
+    };
+    std::vector<SpecSpan> spans(n_slots);
+    size_t cur_batch_idx = entries.size();
+    for (size_t s = 0; s < n_slots; s++) {
+        const auto& [seq_id, pending_tok, pos, remaining] = spec_slots[s];
+        const auto& drafts = drafts_per_slot[s];
+        const size_t n_verify = 1 + drafts.size();
+        spans[s] = {cur_batch_idx, n_verify};
+        for (size_t j = 0; j < n_verify; j++) {
+            const llama_token tok = j == 0 ? static_cast<llama_token>(pending_tok) : drafts[j - 1];
+            if (auto e = batch.add(tok, static_cast<llama_pos>(pos + static_cast<int64_t>(j)),
+                                   static_cast<llama_seq_id>(seq_id), true)) {
+                return fine::Error(decode_error("batch_eval_sample_spec", -1, *e));
+            }
+        }
+        cur_batch_idx += n_verify;
+    }
+
+    int ret = decode_tracked(*ctx, batch);
+    while (ret == 1 && purge_idx < purgeable_seq_ids.size()) {
+        auto victim = static_cast<llama_seq_id>(purgeable_seq_ids[purge_idx++]);
+        llama_memory_seq_rm(llama_get_memory(ctx->ctx), victim, -1, -1);
+        purged.push_back(victim);
+        ret = decode_tracked(*ctx, batch);
+    }
+
+    if (ret == 1) {
+        // KV pressure even after purging: drop drafts and fall back cleanly to
+        // plain 1-token-per-slot bes_decode_range with batch splitting.
+        std::vector<std::tuple<int64_t, int64_t, int64_t, bool>> fallback = std::move(entries);
+        fallback.reserve(fallback.size() + n_slots);
+        for (const auto& [seq_id, pending_tok, pos, remaining] : spec_slots) {
+            fallback.emplace_back(pending_tok, pos, seq_id, true);
+        }
+        int rc = bes_decode_range(*ctx, vocab, fallback, 0, fallback.size(),
+                                  smpl_by_seq, purgeable_seq_ids, purge_idx, purged,
+                                  n_splits, failed, results, batch, err);
+        if (rc != 0) {
+            return fine::Error(decode_error("batch_eval_sample_spec", rc, err));
+        }
+        // Keep seq_prompts synced with fallback results: pending_tok was just
+        // decoded into KV for each spec slot, and the newly sampled token stays
+        // pending for next tick (not pushed yet).
+        for (const auto& [s_sid, pending_tok, _p, _r] : spec_slots) {
+            if (s_sid >= 0 && static_cast<uint32_t>(s_sid) < sp.n_seq) {
+                sp.seq_prompts[static_cast<size_t>(s_sid)].push_back(
+                    static_cast<llama_token>(pending_tok));
+            }
+        }
+        return fine::Ok(std::move(results), std::move(purged), n_splits, std::move(failed));
+    }
+
+    if (ret != 0) {
+        return fine::Error(decode_error("batch_eval_sample_spec", ret, ""));
+    }
+
+    char buf[1024];
+    auto detok = [&](llama_token tok) -> std::string {
+        std::string piece;
+        int pn = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, false);
+        if (pn < 0) {
+            std::vector<char> large_buf(-pn);
+            pn = llama_token_to_piece(vocab, tok, large_buf.data(), large_buf.size(), 0, false);
+            if (pn > 0) piece.assign(large_buf.data(), pn);
+        } else if (pn > 0) {
+            piece.assign(buf, pn);
+        }
+        return piece;
+    };
+
+    // 3a. Sample regular entries (e.g. slots completing prefill this tick).
+    for (size_t i = 0; i < entries.size(); i++) {
+        const auto& [token_id, pos, seq_id, logits] = entries[i];
+        if (!logits) continue;
+        LlamaSampler* smpl =
+            (seq_id >= 0 && static_cast<size_t>(seq_id) < smpl_by_seq.size())
+                ? smpl_by_seq[static_cast<size_t>(seq_id)]
+                : nullptr;
+        if (!smpl) continue;
+
+        llama_token new_token = smpl->sample(ctx->ctx, static_cast<int32_t>(i));
+        bool is_eog = llama_vocab_is_eog(vocab, new_token);
+        std::string piece = is_eog ? std::string() : detok(new_token);
+        results.emplace_back(seq_id, static_cast<int64_t>(new_token), std::move(piece), is_eog);
+    }
+
+    // 3b. Verify each speculative slot and roll back any rejected KV suffix.
+    llama_memory_t mem = llama_get_memory(ctx->ctx);
+    uint64_t total_drafts = 0;
+    uint64_t total_accepted_drafts = 0;
+    uint64_t total_emitted = 0;
+
+    for (size_t s = 0; s < n_slots; s++) {
+        const auto& [seq_id, pending_tok, pos, remaining] = spec_slots[s];
+        const auto& drafts = drafts_per_slot[s];
+        const auto& span = spans[s];
+        LlamaSampler* smpl = smpl_by_seq[static_cast<size_t>(seq_id)];
+        if (!smpl) continue;
+
+        auto& prompt = sp.seq_prompts[static_cast<size_t>(seq_id)];
+        int n_accepted_drafts = 0;
+        int n_accepted_total = 0;
+        size_t n_kv_valid = 0;
+
+        for (size_t j = 0; j < span.n_verify && n_accepted_total < remaining; j++) {
+            llama_token tok = smpl->sample(ctx->ctx, static_cast<int32_t>(span.batch_start + j));
+            bool is_eog = llama_vocab_is_eog(vocab, tok);
+            std::string piece = is_eog ? std::string() : detok(tok);
+
+            results.emplace_back(seq_id, static_cast<int64_t>(tok), std::move(piece), is_eog);
+            // Position pos + j was decoded from an already-accepted token
+            // (pending_tok for j == 0, or an accepted draft for j > 0), so it
+            // stays in KV and enters `prompt` (which tracks tokens in KV, NOT
+            // the newly sampled pending token).
+            prompt.push_back(j == 0 ? static_cast<llama_token>(pending_tok) : drafts[j - 1]);
+            n_kv_valid = j + 1;
+
+            if (is_eog) {
+                break;
+            }
+            n_accepted_total++;
+            total_emitted++;
+
+            if (j < drafts.size() && tok == drafts[j]) {
+                n_accepted_drafts++;
+                continue;
+            }
+            break;
+        }
+
+        total_drafts += drafts.size();
+        total_accepted_drafts += static_cast<uint64_t>(n_accepted_drafts);
+        common_speculative_accept(sp.spec, static_cast<llama_seq_id>(seq_id),
+                                  static_cast<uint16_t>(n_accepted_drafts));
+
+        if (n_kv_valid < span.n_verify) {
+            llama_memory_seq_rm(mem, static_cast<llama_seq_id>(seq_id),
+                                static_cast<llama_pos>(pos + static_cast<int64_t>(n_kv_valid)), -1);
+        }
+    }
+
+    sp.n_iters.fetch_add(1, std::memory_order_relaxed);
+    sp.n_drafts_generated.fetch_add(total_drafts, std::memory_order_relaxed);
+    sp.n_drafts_accepted.fetch_add(total_accepted_drafts, std::memory_order_relaxed);
+    sp.n_tokens_emitted.fetch_add(total_emitted, std::memory_order_relaxed);
+
+    return fine::Ok(std::move(results), std::move(purged), n_splits, std::move(failed));
+}
+LLAMA_NIF(batch_eval_sample_spec, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
 // Build the live counter snapshot as a flat map { atom => term }. Used by
 // speculative_stats (queried from Elixir) and by the streaming NIF when it
@@ -3002,8 +3651,8 @@ fine::Ok<> generate_mtp_tokens(
     // abort scope has restored the target's callback.
     std::lock_guard<std::mutex> run_lock(sp.run_mutex);
     auto* ctx_tgt = sp.ctx_tgt->ctx;
-    auto* ctx_dft = sp.ctx_dft->ctx;
-    auto* sampler = sampler_res->sampler;
+    auto* ctx_dft = sp.has_ctx_dft ? sp.ctx_dft->ctx : nullptr;
+    auto* sampler = sampler_res.get();
     const auto* vocab = sp.ctx_tgt->model->vocab();
     const llama_seq_id seq_id = 0;
     const int32_t n_draft = static_cast<int32_t>(sp.n_draft);
@@ -3032,29 +3681,62 @@ fine::Ok<> generate_mtp_tokens(
 
     std::vector<llama_token> prompt(prompt_token_ids.begin(), prompt_token_ids.end());
 
-    // Wipe any prior KV on seq 0 in both contexts so the spec begins fresh.
-    llama_memory_clear(llama_get_memory(ctx_tgt), true);
-    llama_memory_clear(llama_get_memory(ctx_dft), true);
-    sp.ctx_tgt->forget_batch();
-    sp.ctx_dft->forget_batch();
+    // Prefix KV cache reuse across calls on the same speculative session.
+    // Always leave at least 1 prompt token to decode so we get fresh logits
+    // on the final position (and prime MTP/draft hidden states via process).
+    size_t lcp = 0;
+    while (lcp + 1 < prompt.size() &&
+           lcp < sp.cached_tokens.size() &&
+           prompt[lcp] == sp.cached_tokens[lcp]) {
+        ++lcp;
+    }
 
-    // Prefill the target context with the prompt, then hand each decoded batch
+    bool reused = false;
+    if (lcp > 0) {
+        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+        llama_pos tgt_max = llama_memory_seq_pos_max(mem_tgt, seq_id);
+        llama_pos dft_max = ctx_dft
+            ? llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id)
+            : -1;
+        bool tgt_ok = (tgt_max + 1 >= static_cast<llama_pos>(lcp));
+        bool dft_ok = (!ctx_dft) || (dft_max + 1 >= static_cast<llama_pos>(lcp));
+        if (tgt_ok && dft_ok) {
+            bool exact_tgt = (tgt_max + 1 == static_cast<llama_pos>(lcp));
+            bool exact_dft = (!ctx_dft) || (dft_max + 1 == static_cast<llama_pos>(lcp));
+            if (sp.can_partial_rm || (exact_tgt && exact_dft)) {
+                bool rm_ok = true;
+                if (!exact_tgt) {
+                    rm_ok = llama_memory_seq_rm(mem_tgt, seq_id, static_cast<llama_pos>(lcp), -1);
+                }
+                if (rm_ok && ctx_dft && !exact_dft) {
+                    rm_ok = llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id,
+                                                static_cast<llama_pos>(lcp), -1);
+                }
+                reused = rm_ok;
+            }
+        }
+    }
+
+    if (!reused) {
+        llama_memory_clear(llama_get_memory(ctx_tgt), false);
+        if (ctx_dft) {
+            llama_memory_clear(llama_get_memory(ctx_dft), false);
+        }
+        sp.ctx_tgt->forget_batch();
+        if (sp.has_ctx_dft) {
+            sp.ctx_dft->forget_batch();
+        }
+        sp.cached_tokens.clear();
+        lcp = 0;
+    }
+
+    // Prefill the uncached suffix of the prompt, then hand each decoded batch
     // to the speculative state.
-    //
-    // Upstream removed common_speculative_need_embd in f785fc9ea: a draft
-    // implementation that needs the target's hidden states now arranges its own
-    // extraction -- the MTP impls call llama_set_embeddings_nextn(ctx_tgt, ...)
-    // in their constructors and read it back through
-    // llama_get_embeddings_nextn, which is a separate path from the per-token
-    // logits flag. So the caller no longer has to request logits on every
-    // prefill position; upstream's examples/speculative-simple now passes false
-    // for the whole prompt. We ask for logits on the final prompt token only,
-    // because we sample the first generated token from them below.
     common_batch spec_batch(ctx_tgt);
     TokenBatch& batch = sp.ctx_tgt->fresh_batch();
     const size_t n_batch = static_cast<size_t>(batch.n_batch());
     llama_pos n_past = 0;
-    for (size_t i = 0; i < prompt.size(); i += n_batch) {
+    for (size_t i = lcp; i < prompt.size(); i += n_batch) {
         const size_t n = std::min(prompt.size() - i, n_batch);
 
         batch.clear();
@@ -3063,6 +3745,7 @@ fine::Ok<> generate_mtp_tokens(
             const bool want_logits = i + j == prompt.size() - 1;
             if (auto err = mtp_push(batch, spec_batch, prompt[i + j],
                                     static_cast<llama_pos>(i + j), seq_id, want_logits)) {
+                sp.cached_tokens.clear();
                 send_error("prompt decode failed: " + *err);
                 return fine::Ok();
             }
@@ -3070,6 +3753,7 @@ fine::Ok<> generate_mtp_tokens(
 
         int ret = decode_tracked(*sp.ctx_tgt, batch);
         if (ret != 0) {
+            sp.cached_tokens.clear();
             send_error("prompt decode failed: code=" + std::to_string(ret));
             return fine::Ok();
         }
@@ -3148,9 +3832,14 @@ fine::Ok<> generate_mtp_tokens(
     const auto t_session_start = std::chrono::steady_clock::now();
 
     // Sample the first generated token from the prompt's last position.
+    // Keep `prompt` equal to the tokens already decoded into KV (`[0, n_past)`)
+    // and hold the newly sampled token in `sampled` (= dp.id_last), matching
+    // upstream's speculative-simple convention so n-gram drafters don't
+    // duplicate `id_last` in their lookup pattern.
+    llama_token sampled = 0;
     {
         auto t0 = std::chrono::steady_clock::now();
-        llama_token tok = llama_sampler_sample(sampler, ctx_tgt, -1);
+        llama_token tok = sampler->sample(ctx_tgt, -1);
         sp.us_sample.fetch_add(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count(),
@@ -3159,6 +3848,7 @@ fine::Ok<> generate_mtp_tokens(
         // llama_sampler_sample() already accepts the token internally.
 
         if (llama_vocab_is_eog(vocab, tok)) {
+            sp.cached_tokens.assign(prompt.begin(), prompt.end());
             sp.us_total.fetch_add(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t_session_start).count(),
@@ -3168,13 +3858,13 @@ fine::Ok<> generate_mtp_tokens(
         }
 
         if (!send_token(tok, false)) {
+            sp.cached_tokens.assign(prompt.begin(), prompt.end());
             return fine::Ok();
         }
         sp.n_tokens_emitted.fetch_add(1, std::memory_order_relaxed);
-        prompt.push_back(tok);
+        sampled = tok;
     }
 
-    llama_token sampled = prompt.back();
     int64_t n_emitted = 1;
 
     // Soft seq_rm helper: trims [from, inf) on a context, ignoring failure
@@ -3182,7 +3872,7 @@ fine::Ok<> generate_mtp_tokens(
     // it at points where the exact prior position depends on how many drafts
     // were accepted last iteration, so a no-op return is fine.
     auto soft_seq_rm = [](llama_context* c, llama_seq_id sid, llama_pos from) {
-        llama_memory_seq_rm(llama_get_memory(c), sid, from, -1);
+        if (c) llama_memory_seq_rm(llama_get_memory(c), sid, from, -1);
     };
 
     // Hybrid models like Qwen 3.6 (GDN + attention) report
@@ -3201,8 +3891,15 @@ fine::Ok<> generate_mtp_tokens(
         if (cancel->cancelled.load(std::memory_order_relaxed) ||
             g_exiting.load(std::memory_order_relaxed)) {
             // Caller abandoned the stream — stop quietly.
+            sp.cached_tokens.clear();
             return fine::Ok();
         }
+
+        uint64_t iter_us_draft = 0;
+        uint64_t iter_us_verify = 0;
+        uint64_t iter_us_sample = 0;
+        uint64_t iter_us_ckpt = 0;
+        uint64_t iter_us_other = 0;
 
         sp.n_iters.fetch_add(1, std::memory_order_relaxed);
 
@@ -3211,17 +3908,9 @@ fine::Ok<> generate_mtp_tokens(
         auto t_anchor = std::chrono::steady_clock::now();
 
         // 0. Ensure the draft ctx is at pos n_past - 1 BEFORE drafting.
-        //    After a partial-accept in the previous iteration, ctx_dft may
-        //    still hold positions [n_past, n_past + drafts_prev) that need
-        //    to be discarded; otherwise common_speculative_draft would try
-        //    to decode at pos n_past with pos_max >= n_past and fail the
-        //    M-RoPE consistency check.
         soft_seq_rm(ctx_dft, seq_id, n_past);
 
-        // Snapshot both contexts so we can roll back on partial draft accept.
-        // Skip entirely on dense models — common_context_can_seq_rm reported
-        // PART at init time, so llama_memory_seq_rm handles partial rejection
-        // natively and the checkpoint would be pure overhead.
+        // Snapshot contexts on hybrid models so we can roll back on partial accept.
         if (sp.needs_ckpt) {
             auto t_ck0 = std::chrono::steady_clock::now();
             size_t sz_tgt = llama_state_seq_get_size_ext(ctx_tgt, seq_id, ckpt_flags);
@@ -3229,41 +3918,44 @@ fine::Ok<> generate_mtp_tokens(
             if (sz_tgt > 0) {
                 llama_state_seq_get_data_ext(ctx_tgt, ckpt_tgt.data(), sz_tgt, seq_id, ckpt_flags);
             }
-            size_t sz_dft = llama_state_seq_get_size_ext(ctx_dft, seq_id, ckpt_flags);
-            ckpt_dft.resize(sz_dft);
-            if (sz_dft > 0) {
-                llama_state_seq_get_data_ext(ctx_dft, ckpt_dft.data(), sz_dft, seq_id, ckpt_flags);
+            if (ctx_dft) {
+                size_t sz_dft = llama_state_seq_get_size_ext(ctx_dft, seq_id, ckpt_flags);
+                ckpt_dft.resize(sz_dft);
+                if (sz_dft > 0) {
+                    llama_state_seq_get_data_ext(ctx_dft, ckpt_dft.data(), sz_dft, seq_id, ckpt_flags);
+                }
             }
-            // Bill this to us_ckpt, then slide the anchor past it so the same
-            // microseconds are not also counted as unaccounted "other".
             auto t_ck1 = std::chrono::steady_clock::now();
-            sp.us_ckpt.fetch_add(
-                std::chrono::duration_cast<std::chrono::microseconds>(t_ck1 - t_ck0).count(),
-                std::memory_order_relaxed);
+            iter_us_ckpt += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t_ck1 - t_ck0).count());
             t_anchor += (t_ck1 - t_ck0);
         }
 
-        // 1. Generate drafts from the MTP head's current state.
+        // 1. Generate drafts, capped to the remaining token budget (no drafting
+        //    on the final single token where any draft would be discarded).
         std::vector<llama_token> drafts;
-        {
+        const int64_t remaining = max_tokens - n_emitted;
+        const int32_t iter_n_draft = static_cast<int32_t>(
+            std::min<int64_t>(n_draft, remaining - 1));
+        if (iter_n_draft > 0) {
             auto t0 = std::chrono::steady_clock::now();
-            sp.us_other.fetch_add(
-                std::chrono::duration_cast<std::chrono::microseconds>(t0 - t_anchor).count(),
-                std::memory_order_relaxed);
+            iter_us_other += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t0 - t_anchor).count());
 
             auto& dp = common_speculative_get_draft_params(sp.spec, seq_id);
             dp.drafting = true;
-            dp.n_max    = n_draft;
+            dp.n_max    = iter_n_draft;
             dp.pos0     = n_past;
             dp.id_last  = sampled;
             dp.prompt   = &prompt;
             dp.result   = &drafts;
+            dp.temp     = sampler->temp;
+            dp.seed     = sampler->seed;
 
             common_speculative_draft(sp.spec);
             t_anchor = std::chrono::steady_clock::now();
-            sp.us_draft.fetch_add(
-                std::chrono::duration_cast<std::chrono::microseconds>(t_anchor - t0).count(),
-                std::memory_order_relaxed);
+            iter_us_draft += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t_anchor - t0).count());
         }
 
         // 2. Build the verification batch: [sampled, drafts...] at consecutive
@@ -3275,41 +3967,36 @@ fine::Ok<> generate_mtp_tokens(
             const llama_token tok = i == 0 ? sampled : drafts[i - 1];
             if (auto err = mtp_push(batch, spec_batch, tok,
                                     n_past + static_cast<llama_pos>(i), seq_id, true)) {
+                sp.cached_tokens.clear();
                 send_error("verify decode failed: " + *err);
                 return fine::Ok();
             }
         }
 
         // 2b. Roll the draft ctx back to n_past so common_speculative_process
-        //     can re-decode the verify batch on it. common_speculative_draft
-        //     advances ctx_dft to roughly n_past + drafts.size() via internal
-        //     AR decoding; without this rollback, the next decode on
-        //     ctx_dft would hit an "inconsistent sequence positions" abort
-        //     (M-RoPE requires the current pos_max to be < the batch's first
-        //     position). Mirrors the upstream server's seq_rm between draft
-        //     and process (server-context.cpp:2347–2353).
+        //     can re-decode the verify batch on it.
         soft_seq_rm(ctx_dft, seq_id, n_past);
 
         // 3. Decode on the target context, then feed back into the spec.
         {
             auto t0 = std::chrono::steady_clock::now();
-            sp.us_other.fetch_add(
-                std::chrono::duration_cast<std::chrono::microseconds>(t0 - t_anchor).count(),
-                std::memory_order_relaxed);
+            iter_us_other += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t0 - t_anchor).count());
 
             int ret = decode_tracked(*sp.ctx_tgt, batch);
             if (ret != 0) {
+                sp.cached_tokens.clear();
                 send_error("verify decode failed: code=" + std::to_string(ret));
                 return fine::Ok();
             }
             if (!common_speculative_process(sp.spec, spec_batch)) {
+                sp.cached_tokens.clear();
                 send_error("common_speculative_process failed");
                 return fine::Ok();
             }
             t_anchor = std::chrono::steady_clock::now();
-            sp.us_verify.fetch_add(
-                std::chrono::duration_cast<std::chrono::microseconds>(t_anchor - t0).count(),
-                std::memory_order_relaxed);
+            iter_us_verify += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t_anchor - t0).count());
         }
 
         // 4. Verify: sample at each position, accept the longest prefix of
@@ -3320,28 +4007,14 @@ fine::Ok<> generate_mtp_tokens(
         bool eog = false;
         bool send_failed = false;
 
-        // `n_emitted < max_tokens` is re-checked here and not just by the outer
-        // `while`: this loop emits up to n_verify (= 1 + n_draft) tokens per
-        // iteration, so gating only on entry overshoots the caller's budget by
-        // up to n_draft - 1. Worse, the overshoot is not even constant --- how
-        // many tokens the final iteration emits depends on how many drafts the
-        // target accepts, which varies between runs on a reused session. That
-        // made `max_tokens: 16` return 16, 17 or 18 tokens for the same prompt
-        // under greedy decoding: the token *sequence* was deterministic, the
-        // stopping point was not. Breaking mid-iteration leaves
-        // n_accepted_total < n_verify, so the rollback below discards the
-        // positions that were decoded but never emitted.
         for (int i = 0; i < n_verify && n_emitted < max_tokens; i++) {
             auto t0 = std::chrono::steady_clock::now();
-            sp.us_other.fetch_add(
-                std::chrono::duration_cast<std::chrono::microseconds>(t0 - t_anchor).count(),
-                std::memory_order_relaxed);
-            llama_token tok = llama_sampler_sample(sampler, ctx_tgt, i);
+            iter_us_other += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t0 - t_anchor).count());
+            llama_token tok = sampler->sample(ctx_tgt, i);
             t_anchor = std::chrono::steady_clock::now();
-            sp.us_sample.fetch_add(
-                std::chrono::duration_cast<std::chrono::microseconds>(t_anchor - t0).count(),
-                std::memory_order_relaxed);
-            // llama_sampler_sample() already accepts the token internally.
+            iter_us_sample += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t_anchor - t0).count());
 
             if (llama_vocab_is_eog(vocab, tok)) {
                 eog = true;
@@ -3352,10 +4025,11 @@ fine::Ok<> generate_mtp_tokens(
                 send_failed = true;
                 break;
             }
-            sp.n_tokens_emitted.fetch_add(1, std::memory_order_relaxed);
+            // Commit the previously pending token (decoded at n_past + i) into
+            // `prompt` before advancing `sampled` to `tok`.
+            prompt.push_back(sampled);
             n_emitted += 1;
             n_accepted_total += 1;
-            prompt.push_back(tok);
             sampled = tok;
 
             if (i < (int) drafts.size() && tok == drafts[i]) {
@@ -3365,7 +4039,7 @@ fine::Ok<> generate_mtp_tokens(
             break;  // mismatch (or sampled-from-final-position): stop here
         }
 
-
+        sp.n_tokens_emitted.fetch_add(static_cast<uint64_t>(n_accepted_total), std::memory_order_relaxed);
         sp.n_drafts_generated.fetch_add(drafts.size(), std::memory_order_relaxed);
         sp.n_drafts_accepted.fetch_add(n_accepted_drafts, std::memory_order_relaxed);
 
@@ -3375,9 +4049,6 @@ fine::Ok<> generate_mtp_tokens(
         const int n_unaccepted = n_verify - n_accepted_total;
         if (n_unaccepted > 0) {
             if (sp.needs_ckpt) {
-                // Hybrid model: partial seq_rm isn't supported, so restore
-                // both contexts from the pre-iteration recurrent-state
-                // snapshot and re-decode just the accepted prefix.
                 auto t_rs0 = std::chrono::steady_clock::now();
                 if (!ckpt_tgt.empty()) {
                     llama_state_seq_set_data_ext(ctx_tgt, ckpt_tgt.data(),
@@ -3385,65 +4056,43 @@ fine::Ok<> generate_mtp_tokens(
                 }
                 soft_seq_rm(ctx_tgt, seq_id, n_past);
 
-                if (!ckpt_dft.empty()) {
+                if (ctx_dft && !ckpt_dft.empty()) {
                     llama_state_seq_set_data_ext(ctx_dft, ckpt_dft.data(),
                                                   ckpt_dft.size(), seq_id, ckpt_flags);
                 }
                 soft_seq_rm(ctx_dft, seq_id, n_past);
                 auto t_rs1 = std::chrono::steady_clock::now();
-                sp.us_ckpt.fetch_add(
-                    std::chrono::duration_cast<std::chrono::microseconds>(t_rs1 - t_rs0).count(),
-                    std::memory_order_relaxed);
-                // Same anchor slide as the save above: us_other is closed out
-                // from t_anchor at the end of the iter, so without this the
-                // restore would be billed twice.
+                iter_us_ckpt += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(t_rs1 - t_rs0).count());
                 t_anchor += (t_rs1 - t_rs0);
 
-                // Re-decode the accepted tokens on the target so the next
-                // iteration's draft starts from a consistent state.
-                //
-                // The KV must be rebuilt with the token that was `sampled` at
-                // the top of this iteration (batch element 0, at pos n_past),
-                // followed by all but the LAST emitted token. The last emitted
-                // token becomes the next iteration's `sampled` and is decoded
-                // then — including it here would duplicate it in the context.
-                // `sampled` sits at prompt[size - n_accepted_total - 1], since
-                // the accept loop pushed n_accepted_total tokens after it.
-                //
-                // The draft context was rolled back to n_past above, so the
-                // drafter has lost these positions too: hand the re-decode to
-                // common_speculative_process exactly as the verify batch was,
-                // or the next draft is conditioned on a hole. A DFlash drafter
-                // reads the target's hidden states only through process, and
-                // without this its acceptance collapsed to ~3% on a hybrid
-                // target. Every row asks for output, as the verify batch did,
-                // because the drafter's extraction follows the output rows.
                 if (n_accepted_total > 0) {
                     batch.clear();
                     spec_batch.clear();
                     for (int i = 0; i < n_accepted_total; i++) {
                         llama_token tok =
-                            prompt[prompt.size() - n_accepted_total - 1 + i];
+                            prompt[prompt.size() - n_accepted_total + i];
                         if (auto err = mtp_push(batch, spec_batch, tok,
                                                 n_past + static_cast<llama_pos>(i), seq_id,
                                                 /*output=*/ true)) {
+                            sp.cached_tokens.clear();
                             send_error("rollback re-decode failed: " + *err);
                             return fine::Ok();
                         }
                     }
                     int ret = decode_tracked(*sp.ctx_tgt, batch);
                     if (ret != 0) {
+                        sp.cached_tokens.clear();
                         send_error("rollback re-decode failed: code=" + std::to_string(ret));
                         return fine::Ok();
                     }
                     if (!common_speculative_process(sp.spec, spec_batch)) {
+                        sp.cached_tokens.clear();
                         send_error("common_speculative_process failed after rollback");
                         return fine::Ok();
                     }
                 }
             } else {
-                // Dense model: native partial seq_rm trims the unaccepted
-                // tail of the verify batch in-place. Much cheaper.
                 soft_seq_rm(ctx_tgt, seq_id, n_past + n_accepted_total);
                 soft_seq_rm(ctx_dft, seq_id, n_past + n_accepted_total);
             }
@@ -3451,22 +4100,26 @@ fine::Ok<> generate_mtp_tokens(
 
         n_past += n_accepted_total;
 
+        // Flush per-iteration timing accumulators once per iteration.
+        iter_us_other += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_anchor).count());
+        sp.us_draft.fetch_add(iter_us_draft, std::memory_order_relaxed);
+        sp.us_verify.fetch_add(iter_us_verify, std::memory_order_relaxed);
+        sp.us_sample.fetch_add(iter_us_sample, std::memory_order_relaxed);
+        sp.us_ckpt.fetch_add(iter_us_ckpt, std::memory_order_relaxed);
+        sp.us_other.fetch_add(iter_us_other, std::memory_order_relaxed);
+
         maybe_send_stats();
 
-        // Close out us_other for this iter — captures the post-sample-loop
-        // work plus any implicit GPU-sync wait that bleeds into the next
-        // iter from llama_process's async submission on Metal.
-        sp.us_other.fetch_add(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t_anchor).count(),
-            std::memory_order_relaxed);
-
         if (send_failed) {
-            // Caller process is gone; stop quietly.
+            sp.cached_tokens.clear();
             return fine::Ok();
         }
 
         if (eog) {
+            const size_t n_cached = std::min<size_t>(prompt.size(), static_cast<size_t>(n_past));
+            sp.cached_tokens.assign(prompt.begin(), prompt.begin() + n_cached);
             sp.us_total.fetch_add(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t_session_start).count(),
@@ -3476,14 +4129,16 @@ fine::Ok<> generate_mtp_tokens(
         }
 
         if (n_accepted_total == 0) {
-            // Should never happen — the first sampled token (position 0) is
-            // always taken from the target model itself, so verification
-            // emits at least one token per iteration.
+            sp.cached_tokens.clear();
             send_error("speculative loop made no progress");
             return fine::Ok();
         }
     }
 
+    {
+        const size_t n_cached = std::min<size_t>(prompt.size(), static_cast<size_t>(n_past));
+        sp.cached_tokens.assign(prompt.begin(), prompt.begin() + n_cached);
+    }
     sp.us_total.fetch_add(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t_session_start).count(),
@@ -3506,7 +4161,7 @@ fine::Ok<> generate_tokens(
     fine::ResourcePtr<CancelFlag> cancel)
 {
     auto* ctx = ctx_res->ctx;
-    auto* sampler = sampler_res->sampler;
+    auto* sampler = sampler_res.get();
     const auto* vocab = ctx_res->model->vocab();
 
     // Cancellation: polled per generated token AND installed as the abort
@@ -3538,6 +4193,7 @@ fine::Ok<> generate_tokens(
     }
 
     // Process the prompt in n_batch chunks
+    llama_pos n_past = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
     {
         std::string err;
         int ret = decode_append(*ctx_res, prompt_tokens.data(), prompt_tokens.size(), err);
@@ -3556,6 +4212,7 @@ fine::Ok<> generate_tokens(
             return fine::Ok();
         }
     }
+    n_past += static_cast<llama_pos>(prompt_tokens.size());
 
     // Allocate reusable message env
     MsgEnvGuard msg_env;
@@ -3566,7 +4223,9 @@ fine::Ok<> generate_tokens(
     const ERL_NIF_TERM atom_eog   = enif_make_atom(env, "eog");
     const ERL_NIF_TERM atom_done  = enif_make_atom(env, "done");
     const ERL_NIF_TERM atom_error = enif_make_atom(env, "error");
+    char buf[1024];
     std::vector<char> large_buf;
+    TokenBatch& batch = ctx_res->fresh_batch();
 
     // Generation loop
     for (int64_t i = 0; i < max_tokens; i++) {
@@ -3577,9 +4236,9 @@ fine::Ok<> generate_tokens(
             return fine::Ok();
         }
 
-        // llama_sampler_sample() already accepts the selected token; calling
-        // llama_sampler_accept() again would double-advance grammar state.
-        llama_token new_token = llama_sampler_sample(sampler, ctx, -1);
+        // LlamaSampler::sample() already accepts the selected token; calling
+        // accept() again would double-advance grammar state.
+        llama_token new_token = sampler->sample(ctx, -1);
 
         if (llama_vocab_is_eog(vocab, new_token)) {
             enif_clear_env(msg_env);
@@ -3590,7 +4249,6 @@ fine::Ok<> generate_tokens(
         }
 
         // Detokenize (fast path uses the stack buffer; large_buf only on overflow)
-        char buf[1024];
         int n = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, false);
         const char* piece_data = buf;
         int piece_len = n;
@@ -3617,9 +4275,24 @@ fine::Ok<> generate_tokens(
             return fine::Ok();
         }
 
-        // Decode next token
-        std::string err;
-        int ret = decode_append(*ctx_res, &new_token, 1, err);
+        // Skip decoding the final sampled token — its logits are never used.
+        if (i + 1 >= max_tokens) {
+            break;
+        }
+
+        // Decode next token directly with tracked n_past
+        batch.clear();
+        if (batch.add(new_token, n_past++, 0, true)) {
+            enif_clear_env(msg_env);
+            ref_copy = enif_make_copy(msg_env, ref);
+            ERL_NIF_TERM err_msg = enif_make_tuple2(msg_env, ref_copy,
+                enif_make_tuple2(msg_env,
+                    atom_error,
+                    make_binary_term(msg_env, "decode failed during generation", 30)));
+            enif_send(env, &caller_pid, msg_env, err_msg);
+            return fine::Ok();
+        }
+        int ret = decode_tracked(*ctx_res, batch);
         if (ret == 2) {
             // Aborted by the cancel flag — stop quietly.
             return fine::Ok();
@@ -3658,7 +4331,7 @@ generate(
     fine::ResourcePtr<CancelFlag> cancel)
 {
     auto* ctx = ctx_res->ctx;
-    auto* sampler = sampler_res->sampler;
+    auto* sampler = sampler_res.get();
     const auto* vocab = ctx_res->model->vocab();
 
     // Cancellation: polled per token; the abort callback interrupts long
@@ -3676,6 +4349,7 @@ generate(
     }
 
     // Process the prompt in n_batch chunks
+    llama_pos n_past = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
     std::string err;
     int ret = decode_append(*ctx_res, prompt_tokens.data(), prompt_tokens.size(), err);
     if (ret == 2) {
@@ -3684,19 +4358,27 @@ generate(
     if (ret != 0) {
         return fine::Error(decode_error("prompt decode", ret, err));
     }
+    n_past += static_cast<llama_pos>(prompt_tokens.size());
 
     // Generation loop
     std::string result;
+    if (max_tokens > 0) {
+        result.reserve(static_cast<size_t>(std::min<int64_t>(max_tokens, 4096)) * 6);
+    }
+    char buf[1024];
+    std::vector<char> large_buf;
+    TokenBatch& batch = ctx_res->fresh_batch();
+
     for (int64_t i = 0; i < max_tokens; i++) {
         if (cancel->cancelled.load(std::memory_order_relaxed) ||
             g_exiting.load(std::memory_order_relaxed)) {
             break;
         }
 
-        // llama_sampler_sample() applies the sampler chain, selects a token, and
+        // LlamaSampler::sample() applies the sampler chain, selects a token, and
         // already accepts it (advancing grammar state / penalties). Do NOT call
-        // llama_sampler_accept() again — a double-accept corrupts grammar state.
-        llama_token new_token = llama_sampler_sample(sampler, ctx, -1);
+        // accept() again — a double-accept corrupts grammar state.
+        llama_token new_token = sampler->sample(ctx, -1);
 
         // Check for end-of-generation
         if (llama_vocab_is_eog(vocab, new_token)) {
@@ -3704,23 +4386,31 @@ generate(
         }
 
         // Detokenize the new token
-        char buf[1024];
         int n = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, false);
         if (n < 0) {
-            std::vector<char> large_buf(-n);
+            large_buf.resize(-n);
             n = llama_token_to_piece(vocab, new_token, large_buf.data(), large_buf.size(), 0, false);
             if (n > 0) result.append(large_buf.data(), n);
         } else if (n > 0) {
             result.append(buf, n);
         }
 
+        // Skip decoding the final sampled token — its logits are never used.
+        if (i + 1 >= max_tokens) {
+            break;
+        }
+
         // Decode the new token for next iteration
-        ret = decode_append(*ctx_res, &new_token, 1, err);
+        batch.clear();
+        if (auto e = batch.add(new_token, n_past++, 0, true)) {
+            return fine::Error(decode_error("generation decode", -1, *e));
+        }
+        ret = decode_tracked(*ctx_res, batch);
         if (ret == 2) {
             break;
         }
         if (ret != 0) {
-            return fine::Error(decode_error("generation decode", ret, err));
+            return fine::Error(decode_error("generation decode", ret, ""));
         }
     }
 

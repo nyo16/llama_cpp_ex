@@ -101,7 +101,11 @@ defmodule LlamaCppEx.NIF do
         _kv_unified,
         _ctx_type,
         _n_rs_seq,
-        _ctx_other
+        _ctx_other,
+        _n_outputs_max,
+        _n_outputs_max_per_seq,
+        _moe_cache_size,
+        _moe_cache_cpu_share
       ),
       do: :erlang.nif_error(:not_loaded)
 
@@ -142,6 +146,7 @@ defmodule LlamaCppEx.NIF do
 
   def sampler_accept(_sampler, _token), do: :erlang.nif_error(:not_loaded)
   def sampler_reset(_sampler), do: :erlang.nif_error(:not_loaded)
+  def sampler_clone(_sampler), do: :erlang.nif_error(:not_loaded)
   def sampler_sample(_sampler, _ctx), do: :erlang.nif_error(:not_loaded)
 
   # Decode
@@ -155,10 +160,20 @@ defmodule LlamaCppEx.NIF do
   def memory_seq_pos_max(_ctx, _seq_id), do: :erlang.nif_error(:not_loaded)
   def context_can_seq_rm(_ctx), do: :erlang.nif_error(:not_loaded)
 
-  # Sequence state save/restore (RAM prompt cache)
+  # Sequence state save/restore (RAM prompt cache, partial checkpoints, disk cache)
   def state_seq_get_size(_ctx, _seq_id), do: :erlang.nif_error(:not_loaded)
   def state_seq_get_data(_ctx, _seq_id), do: :erlang.nif_error(:not_loaded)
   def state_seq_set_data(_ctx, _state_bin, _dest_seq_id), do: :erlang.nif_error(:not_loaded)
+  def state_seq_get_size_ext(_ctx, _seq_id, _flags), do: :erlang.nif_error(:not_loaded)
+  def state_seq_get_data_ext(_ctx, _seq_id, _flags), do: :erlang.nif_error(:not_loaded)
+
+  def state_seq_set_data_ext(_ctx, _state_bin, _dest_seq_id, _flags),
+    do: :erlang.nif_error(:not_loaded)
+
+  def state_seq_save_file(_ctx, _path, _seq_id, _tokens), do: :erlang.nif_error(:not_loaded)
+
+  def state_seq_load_file(_ctx, _path, _dest_seq_id, _max_tokens),
+    do: :erlang.nif_error(:not_loaded)
 
   # Chat templates (jinja, via llama.cpp's common library). The request is JSON;
   # see chat_request_inputs in llama_nif.cpp.
@@ -166,6 +181,7 @@ defmodule LlamaCppEx.NIF do
   def chat_session_new(_model, _request_json), do: :erlang.nif_error(:not_loaded)
   def chat_session_append(_session, _tokens), do: :erlang.nif_error(:not_loaded)
   def chat_session_parse(_session, _final), do: :erlang.nif_error(:not_loaded)
+  def chat_session_push_and_parse(_session, _tokens), do: :erlang.nif_error(:not_loaded)
 
   # Cancellation (cooperative flag polled by the stateless generation loops)
   def cancel_flag_new, do: :erlang.nif_error(:not_loaded)
@@ -175,8 +191,15 @@ defmodule LlamaCppEx.NIF do
   def generate_tokens(_ctx, _sampler, _prompt_tokens, _max_tokens, _caller_pid, _ref, _cancel),
     do: :erlang.nif_error(:not_loaded)
 
-  # Speculative decoding (MTP)
+  # Speculative decoding (MTP / draft / n-gram / stacked)
   def speculative_init(_ctx_tgt, _ctx_dft, _n_draft, _type), do: :erlang.nif_error(:not_loaded)
+
+  def speculative_init_ex(_ctx_tgt, _ctx_dft, _n_draft, _n_seq, _types),
+    do: :erlang.nif_error(:not_loaded)
+
+  def speculative_seq_begin(_spec, _seq_id, _prompt_tokens),
+    do: :erlang.nif_error(:not_loaded)
+
   def speculative_stats(_spec), do: :erlang.nif_error(:not_loaded)
   def speculative_print_stats(_spec), do: :erlang.nif_error(:not_loaded)
 
@@ -210,6 +233,9 @@ defmodule LlamaCppEx.NIF do
   def batch_eval(_ctx, _entries), do: :erlang.nif_error(:not_loaded)
 
   def batch_eval_sample(_ctx, _entries, _samplers, _purgeable_seq_ids),
+    do: :erlang.nif_error(:not_loaded)
+
+  def batch_eval_sample_spec(_ctx, _spec, _entries, _spec_slots, _samplers, _purgeable_seq_ids),
     do: :erlang.nif_error(:not_loaded)
 
   def sampler_sample_at(_sampler, _ctx, _idx), do: :erlang.nif_error(:not_loaded)
