@@ -311,25 +311,9 @@ defmodule LlamaCppEx.ModelManager do
   """
   @spec embed(id(), String.t(), keyword()) :: {:ok, [float()] | binary()} | {:error, term()}
   def embed(id, text, opts \\ []) do
-    case route(id) do
-      {:ok, {:direct, model, e}} ->
-        if :embed in e.capabilities do
-          touch(e.id)
-
-          if is_pid(e.embed_worker_pid) and Process.alive?(e.embed_worker_pid) do
-            EmbedWorker.embed(e.embed_worker_pid, text, opts)
-          else
-            LlamaCppEx.Embedding.embed(model, text, opts)
-          end
-        else
-          {:error, :not_embedding_model}
-        end
-
-      {:ok, {:server, _pid, _e}} ->
-        {:error, :not_embedding_model}
-
-      {:error, _} = err ->
-        err
+    with {:ok, model, e} <- route_embed(id) do
+      touch(e.id)
+      dispatch_embed(model, e.embed_worker_pid, text, opts)
     end
   end
 
@@ -341,25 +325,38 @@ defmodule LlamaCppEx.ModelManager do
   @spec embed_batch(id(), [String.t()], keyword()) ::
           {:ok, [[float()] | binary()]} | {:error, term()}
   def embed_batch(id, texts, opts \\ []) when is_list(texts) do
+    with {:ok, model, e} <- route_embed(id) do
+      touch(e.id)
+      dispatch_embed_batch(model, e.embed_worker_pid, texts, opts)
+    end
+  end
+
+  defp route_embed(id) do
     case route(id) do
       {:ok, {:direct, model, e}} ->
-        if :embed in e.capabilities do
-          touch(e.id)
-
-          if is_pid(e.embed_worker_pid) and Process.alive?(e.embed_worker_pid) do
-            EmbedWorker.embed_batch(e.embed_worker_pid, texts, opts)
-          else
-            LlamaCppEx.Embedding.embed_batch(model, texts, opts)
-          end
-        else
-          {:error, :not_embedding_model}
-        end
+        if :embed in e.capabilities, do: {:ok, model, e}, else: {:error, :not_embedding_model}
 
       {:ok, {:server, _pid, _e}} ->
         {:error, :not_embedding_model}
 
       {:error, _} = err ->
         err
+    end
+  end
+
+  defp dispatch_embed(model, worker_pid, text, opts) do
+    if is_pid(worker_pid) and Process.alive?(worker_pid) do
+      EmbedWorker.embed(worker_pid, text, opts)
+    else
+      LlamaCppEx.Embedding.embed(model, text, opts)
+    end
+  end
+
+  defp dispatch_embed_batch(model, worker_pid, texts, opts) do
+    if is_pid(worker_pid) and Process.alive?(worker_pid) do
+      EmbedWorker.embed_batch(worker_pid, texts, opts)
+    else
+      LlamaCppEx.Embedding.embed_batch(model, texts, opts)
     end
   end
 

@@ -516,21 +516,28 @@ defmodule LlamaCppEx.Server do
   defp prepare_token_request_opts(server, req_opts) do
     case lookup_registered_meta(server) do
       {:ok, {model, default_sampler_opts}} ->
-        with {:ok, sampler} <- build_request_sampler(model, default_sampler_opts, req_opts) do
-          {:ok, [{:sampler, sampler} | req_opts]}
-        end
+        attach_built_sampler(model, default_sampler_opts, req_opts)
 
       :unregistered ->
-        case Keyword.get(req_opts, :grammar, "") do
-          grammar when grammar in [nil, ""] ->
-            {:ok, req_opts}
+        prepare_unregistered_request_opts(server, req_opts)
+    end
+  end
 
-          _ ->
-            with {:ok, {model, default_sampler_opts}} <- fetch_meta(server),
-                 {:ok, sampler} <- build_request_sampler(model, default_sampler_opts, req_opts) do
-              {:ok, [{:sampler, sampler} | req_opts]}
-            end
+  defp prepare_unregistered_request_opts(server, req_opts) do
+    case Keyword.get(req_opts, :grammar, "") do
+      grammar when grammar in [nil, ""] ->
+        {:ok, req_opts}
+
+      _ ->
+        with {:ok, {model, default_sampler_opts}} <- fetch_meta(server) do
+          attach_built_sampler(model, default_sampler_opts, req_opts)
         end
+    end
+  end
+
+  defp attach_built_sampler(model, default_sampler_opts, req_opts) do
+    with {:ok, sampler} <- build_request_sampler(model, default_sampler_opts, req_opts) do
+      {:ok, [{:sampler, sampler} | req_opts]}
     end
   end
 
@@ -977,34 +984,11 @@ defmodule LlamaCppEx.Server do
     kv_unified = Keyword.get(opts, :kv_unified, true)
     model_opts = Keyword.take(opts, Model.tuning_option_keys())
     context_opts = Keyword.take(opts, Context.tuning_option_keys())
-
-    # Size output logits buffer tightly to what this server actually samples per
-    # tick: 1 per slot normally, or (1 + n_draft) per slot with speculation.
-    # Avoids multi-hundred-MB / GB default logits buffers on large-vocab models.
-    per_seq_outputs = if state.speculative == :none, do: 1, else: 1 + state.n_draft
-    n_outputs_max = state.n_parallel * per_seq_outputs
-
-    n_rs_seq =
-      case Keyword.get(opts, :n_rs_seq) do
-        n when is_integer(n) and n >= 0 -> n
-        _ -> if(state.speculative == :none, do: 0, else: state.n_draft)
-      end
+    target_ctx_opts = build_target_context_opts(state, n_ctx, kv_unified, opts, context_opts)
 
     with :ok <- LlamaCppEx.init(),
          {:ok, model} <- Model.load(model_path, [n_gpu_layers: n_gpu_layers] ++ model_opts),
-         {:ok, ctx} <-
-           Context.create(
-             model,
-             [
-               n_ctx: n_ctx,
-               n_batch: state.n_batch,
-               n_seq_max: state.n_parallel,
-               kv_unified: kv_unified,
-               n_rs_seq: n_rs_seq,
-               n_outputs_max: n_outputs_max,
-               n_outputs_max_per_seq: per_seq_outputs
-             ] ++ context_opts
-           ),
+         {:ok, ctx} <- Context.create(model, target_ctx_opts),
          {:ok, draft_model, draft_ctx} <-
            load_draft_resources(
              draft_model_path,
@@ -1017,32 +1001,10 @@ defmodule LlamaCppEx.Server do
              context_opts
            ),
          {:ok, slots} <- create_slots(model, state.sampler_opts, state.n_parallel) do
-      # Publish the model handle and default sampler options for callers:
-      # tokenization, chat templating, and sampler creation all happen
-      # client-side without a GenServer.call round-trip.
-      # The Registry entries are removed automatically when this process dies.
-      {:ok, _} = Registry.register(LlamaCppEx.Registry, {__MODULE__, self()}, model)
-
-      {:ok, _} =
-        Registry.register(
-          LlamaCppEx.Registry,
-          {__MODULE__, :meta, self()},
-          {model, state.sampler_opts}
-        )
-
-      # Probe seq_rm support BEFORE any decode work or speculative init — the
-      # call has the side effect of clearing KV memory.
+      register_server_meta(model, state.sampler_opts)
       seq_rm_kind = LlamaCppEx.NIF.context_can_seq_rm(ctx.ref)
-
       spec_ref = init_server_speculative(ctx, draft_ctx, state, seq_rm_kind)
-
-      if state.cache_prompt and seq_rm_kind == :full do
-        Logger.info(
-          "LlamaCppEx.Server: cache_prompt: true requested and model reports " <>
-            "seq_rm support = :full (hybrid GDN). Prefix cache will use exact-prefix " <>
-            "continuations and up to #{state.n_ctx_checkpoints} compact context checkpoints."
-        )
-      end
+      maybe_log_hybrid_cache_mode(state, seq_rm_kind)
 
       {:noreply,
        %{
@@ -1052,9 +1014,7 @@ defmodule LlamaCppEx.Server do
            draft_model: draft_model,
            draft_ctx: draft_ctx,
            slots: slots,
-           cross_slot_sharing:
-             kv_unified and
-               (seq_rm_kind == :part or (seq_rm_kind == :full and state.n_ctx_checkpoints > 0)),
+           cross_slot_sharing: cross_slot_sharing_enabled?(kv_unified, seq_rm_kind, state),
            seq_rm_kind: seq_rm_kind,
            spec_ref: spec_ref
        }}
@@ -1063,6 +1023,55 @@ defmodule LlamaCppEx.Server do
         {:stop, {:load_failed, reason}, state}
     end
   end
+
+  defp build_target_context_opts(state, n_ctx, kv_unified, opts, context_opts) do
+    per_seq_outputs = if state.speculative == :none, do: 1, else: 1 + state.n_draft
+    n_outputs_max = state.n_parallel * per_seq_outputs
+    n_rs_seq = resolve_n_rs_seq(opts, state)
+
+    [
+      n_ctx: n_ctx,
+      n_batch: state.n_batch,
+      n_seq_max: state.n_parallel,
+      kv_unified: kv_unified,
+      n_rs_seq: n_rs_seq,
+      n_outputs_max: n_outputs_max,
+      n_outputs_max_per_seq: per_seq_outputs
+    ] ++ context_opts
+  end
+
+  defp resolve_n_rs_seq(opts, state) do
+    case Keyword.get(opts, :n_rs_seq) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> if(state.speculative == :none, do: 0, else: state.n_draft)
+    end
+  end
+
+  defp register_server_meta(model, sampler_opts) do
+    {:ok, _} = Registry.register(LlamaCppEx.Registry, {__MODULE__, self()}, model)
+
+    {:ok, _} =
+      Registry.register(LlamaCppEx.Registry, {__MODULE__, :meta, self()}, {model, sampler_opts})
+
+    :ok
+  end
+
+  defp cross_slot_sharing_enabled?(kv_unified, :part, _state), do: kv_unified
+
+  defp cross_slot_sharing_enabled?(kv_unified, :full, state),
+    do: kv_unified and state.n_ctx_checkpoints > 0
+
+  defp cross_slot_sharing_enabled?(_kv_unified, _seq_rm_kind, _state), do: false
+
+  defp maybe_log_hybrid_cache_mode(%{cache_prompt: true, n_ctx_checkpoints: max_ckpts}, :full) do
+    Logger.info(
+      "LlamaCppEx.Server: cache_prompt: true requested and model reports " <>
+        "seq_rm support = :full (hybrid GDN). Prefix cache will use exact-prefix " <>
+        "continuations and up to #{max_ckpts} compact context checkpoints."
+    )
+  end
+
+  defp maybe_log_hybrid_cache_mode(_state, _seq_rm_kind), do: :ok
 
   defp load_draft_resources(nil, _ctx, _state, _n_ctx, _ngl, _kvu, _mopts, _copts),
     do: {:ok, nil, nil}
@@ -1345,59 +1354,10 @@ defmodule LlamaCppEx.Server do
         {:reply, {:error, :no_slots}, state}
 
       {:ok, seq_id, lcp, state} ->
-        state = update_session_mapping(state, seq_id, session_key(req_opts))
-        slot = state.slots[seq_id]
+        {reply, state} =
+          do_warm_prefix(state, seq_id, token_ids, n_tokens, lcp, scope, save_to_ram?, req_opts)
 
-        raw_match =
-          cond do
-            slot.cache_scope != scope -> 0
-            is_integer(lcp) -> min(lcp, n_tokens)
-            true -> min(Slots.common_prefix_length(token_ids, slot.cached_tokens), n_tokens)
-          end
-
-        {state, n_match} =
-          prepare_warm_slot(state, seq_id, slot, token_ids, raw_match)
-
-        case prefill_warm_tokens(state, seq_id, token_ids, n_match, n_tokens) do
-          :ok ->
-            checkpoints =
-              maybe_append_checkpoint(
-                state,
-                seq_id,
-                if(n_match > 0,
-                  do: Enum.filter(slot.checkpoints, &(&1.pos <= n_match)),
-                  else: []
-                ),
-                n_tokens
-              )
-
-            warm_slot =
-              state.slots[seq_id]
-              |> Map.merge(idle_slot_fields(token_ids, n_tokens, scope))
-              |> Map.put(:checkpoints, checkpoints)
-              |> Map.put(:t_last_used, System.monotonic_time())
-
-            state = put_in(state.slots[seq_id], warm_slot)
-
-            state =
-              if save_to_ram? do
-                maybe_save_to_ram_cache(state, seq_id, warm_slot)
-              else
-                state
-              end
-
-            {:reply, {:ok, %{seq_id: seq_id, tokens: n_tokens, cached_tokens: n_match}}, state}
-
-          {:error, reason} ->
-            _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
-
-            reset =
-              state.slots[seq_id]
-              |> Map.merge(idle_slot_fields([], 0))
-              |> Map.put(:t_last_used, System.monotonic_time())
-
-            {:reply, {:error, reason}, put_in(state.slots[seq_id], reset)}
-        end
+        {:reply, reply, state}
     end
   end
 
@@ -1421,52 +1381,103 @@ defmodule LlamaCppEx.Server do
     scope = Keyword.get(opts, :cache_scope)
     req_opts = [cache_scope: scope, session: Keyword.get(opts, :session)]
 
-    target_seq =
-      case Keyword.get(opts, :seq_id) do
-        nil ->
-          case idle_slots(state) do
-            [] -> {:error, :no_slots}
-            idle -> {:ok, Slots.pick_lru_slot(idle)}
-          end
-
-        seq_id ->
-          case Map.get(state.slots, seq_id) do
-            nil -> {:error, :invalid_seq_id}
-            %{state: :idle} -> {:ok, seq_id}
-            _ -> {:error, :slot_busy}
-          end
-      end
-
-    case target_seq do
+    case pick_load_target_seq(state, Keyword.get(opts, :seq_id)) do
       {:error, reason} ->
         {:reply, {:error, reason}, state}
 
       {:ok, seq_id} ->
-        slot = state.slots[seq_id]
-        state = maybe_save_to_ram_cache(state, seq_id, slot)
-        _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
+        {reply, state} = do_load_slot_cache(state, seq_id, path, scope, req_opts)
+        {:reply, reply, state}
+    end
+  end
 
-        case Context.load_seq_file(state.ctx, path, seq_id) do
-          {:ok, tokens, bytes} ->
-            n_tokens = length(tokens)
-            state = update_session_mapping(state, seq_id, session_key(req_opts))
+  defp do_warm_prefix(state, seq_id, token_ids, n_tokens, lcp, scope, save_to_ram?, req_opts) do
+    state = update_session_mapping(state, seq_id, session_key(req_opts))
+    slot = state.slots[seq_id]
+    raw_match = warm_raw_match(slot, token_ids, n_tokens, lcp, scope)
+    {state, n_match} = prepare_warm_slot(state, seq_id, slot, token_ids, raw_match)
 
-            loaded_slot =
-              state.slots[seq_id]
-              |> Map.merge(idle_slot_fields(tokens, n_tokens, scope))
-              |> Map.put(:t_last_used, System.monotonic_time())
+    case prefill_warm_tokens(state, seq_id, token_ids, n_match, n_tokens) do
+      :ok ->
+        state =
+          commit_warm_slot(state, seq_id, slot, token_ids, n_tokens, n_match, scope, save_to_ram?)
 
-            state = put_in(state.slots[seq_id], loaded_slot)
-            {:reply, {:ok, %{seq_id: seq_id, tokens: n_tokens, bytes: bytes}}, state}
+        {{:ok, %{seq_id: seq_id, tokens: n_tokens, cached_tokens: n_match}}, state}
 
-          {:error, reason} ->
-            reset =
-              state.slots[seq_id]
-              |> Map.merge(idle_slot_fields([], 0))
-              |> Map.put(:t_last_used, System.monotonic_time())
+      {:error, reason} ->
+        {{:error, reason}, clear_slot_on_error(state, seq_id)}
+    end
+  end
 
-            {:reply, {:error, reason}, put_in(state.slots[seq_id], reset)}
-        end
+  defp warm_raw_match(slot, _token_ids, _n_tokens, _lcp, scope) when slot.cache_scope != scope,
+    do: 0
+
+  defp warm_raw_match(_slot, _token_ids, n_tokens, lcp, _scope) when is_integer(lcp),
+    do: min(lcp, n_tokens)
+
+  defp warm_raw_match(slot, token_ids, n_tokens, _lcp, _scope),
+    do: min(Slots.common_prefix_length(token_ids, slot.cached_tokens), n_tokens)
+
+  defp commit_warm_slot(state, seq_id, slot, token_ids, n_tokens, n_match, scope, save_to_ram?) do
+    kept_ckpts = if n_match > 0, do: Enum.filter(slot.checkpoints, &(&1.pos <= n_match)), else: []
+    checkpoints = maybe_append_checkpoint(state, seq_id, kept_ckpts, n_tokens)
+
+    warm_slot =
+      state.slots[seq_id]
+      |> Map.merge(idle_slot_fields(token_ids, n_tokens, scope))
+      |> Map.put(:checkpoints, checkpoints)
+      |> Map.put(:t_last_used, System.monotonic_time())
+
+    state = put_in(state.slots[seq_id], warm_slot)
+    if save_to_ram?, do: maybe_save_to_ram_cache(state, seq_id, warm_slot), else: state
+  end
+
+  defp clear_slot_on_error(state, seq_id) do
+    _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
+
+    reset =
+      state.slots[seq_id]
+      |> Map.merge(idle_slot_fields([], 0))
+      |> Map.put(:t_last_used, System.monotonic_time())
+
+    put_in(state.slots[seq_id], reset)
+  end
+
+  defp pick_load_target_seq(state, nil) do
+    case idle_slots(state) do
+      [] -> {:error, :no_slots}
+      idle -> {:ok, Slots.pick_lru_slot(idle)}
+    end
+  end
+
+  defp pick_load_target_seq(state, seq_id) do
+    case Map.get(state.slots, seq_id) do
+      nil -> {:error, :invalid_seq_id}
+      %{state: :idle} -> {:ok, seq_id}
+      _ -> {:error, :slot_busy}
+    end
+  end
+
+  defp do_load_slot_cache(state, seq_id, path, scope, req_opts) do
+    slot = state.slots[seq_id]
+    state = maybe_save_to_ram_cache(state, seq_id, slot)
+    _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
+
+    case Context.load_seq_file(state.ctx, path, seq_id) do
+      {:ok, tokens, bytes} ->
+        n_tokens = length(tokens)
+        state = update_session_mapping(state, seq_id, session_key(req_opts))
+
+        loaded_slot =
+          state.slots[seq_id]
+          |> Map.merge(idle_slot_fields(tokens, n_tokens, scope))
+          |> Map.put(:t_last_used, System.monotonic_time())
+
+        {{:ok, %{seq_id: seq_id, tokens: n_tokens, bytes: bytes}},
+         put_in(state.slots[seq_id], loaded_slot)}
+
+      {:error, reason} ->
+        {{:error, reason}, clear_slot_on_error(state, seq_id)}
     end
   end
 
@@ -1718,41 +1729,33 @@ defmodule LlamaCppEx.Server do
   # makes the same n_past-- adjustment). An uncapped full match would enter the
   # tick with nothing to prefill and no logits to sample — a stuck slot.
   defp own_cache_match(state, slot, tokens, n_tokens, cache_prompt?, scope, lcp) do
-    max_reuse = n_tokens - 1
-
-    raw_match =
-      cond do
-        not cache_prompt? ->
-          0
-
-        # A cached prefix belongs to the scope that produced it. Reusing it for a
-        # different scope hands one caller's KV to another — the tokens match, so
-        # nothing downstream would notice.
-        slot.cache_scope != scope ->
-          0
-
-        # acquire_slot/3 already matched `tokens` against this slot's cache.
-        is_integer(lcp) ->
-          min(lcp, max_reuse)
-
-        true ->
-          min(Slots.common_prefix_length(tokens, slot.cached_tokens), max_reuse)
-      end
-
-    needs_trim = raw_match > 0 and raw_match < slot.cached_pos
-
-    own_match =
-      if needs_trim and state.seq_rm_kind == :full do
-        case best_checkpoint_at_or_before(slot.checkpoints, raw_match) do
-          %{pos: ckpt_pos} -> ckpt_pos
-          nil -> 0
-        end
-      else
-        raw_match
-      end
-
+    raw_match = compute_raw_own_match(slot, tokens, n_tokens - 1, cache_prompt?, scope, lcp)
+    own_match = resolve_own_match_for_seq_rm(state.seq_rm_kind, slot, raw_match)
     {raw_match, own_match}
   end
+
+  defp compute_raw_own_match(_slot, _tokens, _max_reuse, false, _scope, _lcp), do: 0
+
+  defp compute_raw_own_match(slot, _tokens, _max_reuse, true, scope, _lcp)
+       when slot.cache_scope != scope,
+       do: 0
+
+  defp compute_raw_own_match(_slot, _tokens, max_reuse, true, _scope, lcp)
+       when is_integer(lcp),
+       do: min(lcp, max_reuse)
+
+  defp compute_raw_own_match(slot, tokens, max_reuse, true, _scope, _lcp),
+    do: min(Slots.common_prefix_length(tokens, slot.cached_tokens), max_reuse)
+
+  defp resolve_own_match_for_seq_rm(:full, slot, raw_match)
+       when raw_match > 0 and raw_match < slot.cached_pos do
+    case best_checkpoint_at_or_before(slot.checkpoints, raw_match) do
+      %{pos: ckpt_pos} -> ckpt_pos
+      nil -> 0
+    end
+  end
+
+  defp resolve_own_match_for_seq_rm(_kind, _slot, raw_match), do: raw_match
 
   defp best_checkpoint_at_or_before([], _max_pos), do: nil
 
@@ -1879,42 +1882,38 @@ defmodule LlamaCppEx.Server do
     state = maybe_save_to_ram_cache(state, seq_id, slot)
     _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
 
-    # A partial cross-sequence copy is only expressible on a unified KV cache;
-    # the NIF refuses it on a split cache rather than letting llama.cpp abort the
-    # VM. On hybrid `:full` models, `memory_seq_cp` copies `mem_attn` [0, lcp)
-    # and we immediately restore `donor_ckpt.bin` (PARTIAL_ONLY) into `seq_id`,
-    # which detaches `seq_id` from the donor's recurrent cell and loads the exact
-    # recurrent state at `donor_lcp - 1`.
     case LlamaCppEx.NIF.memory_seq_cp(state.ctx.ref, donor_id, seq_id, 0, donor_lcp) do
       :ok ->
-        case donor_ckpt do
-          nil ->
-            {put_in(state.slots[seq_id].checkpoints, []), donor_lcp}
-
-          %{bin: bin} = ckpt ->
-            case LlamaCppEx.NIF.state_seq_set_data_ext(
-                   state.ctx.ref,
-                   bin,
-                   seq_id,
-                   @state_flag_partial_only
-                 ) do
-              {:ok, _} ->
-                {put_in(state.slots[seq_id].checkpoints, [ckpt]), donor_lcp}
-
-              {:error, reason} ->
-                Logger.warning(
-                  "LlamaCppEx.Server: hybrid donor checkpoint restore failed (#{inspect(reason)}); " <>
-                    "re-prefilling seq #{seq_id} from scratch"
-                )
-
-                _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
-                {put_in(state.slots[seq_id].checkpoints, []), 0}
-            end
-        end
+        finalize_donor_adoption(state, seq_id, donor_lcp, donor_ckpt)
 
       {:error, reason} ->
         Logger.warning(
           "LlamaCppEx.Server: donor cache adoption refused (#{inspect(reason)}); " <>
+            "re-prefilling seq #{seq_id} from scratch"
+        )
+
+        _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
+        {put_in(state.slots[seq_id].checkpoints, []), 0}
+    end
+  end
+
+  defp finalize_donor_adoption(state, seq_id, donor_lcp, nil) do
+    {put_in(state.slots[seq_id].checkpoints, []), donor_lcp}
+  end
+
+  defp finalize_donor_adoption(state, seq_id, donor_lcp, %{bin: bin} = ckpt) do
+    case LlamaCppEx.NIF.state_seq_set_data_ext(
+           state.ctx.ref,
+           bin,
+           seq_id,
+           @state_flag_partial_only
+         ) do
+      {:ok, _} ->
+        {put_in(state.slots[seq_id].checkpoints, [ckpt]), donor_lcp}
+
+      {:error, reason} ->
+        Logger.warning(
+          "LlamaCppEx.Server: hybrid donor checkpoint restore failed (#{inspect(reason)}); " <>
             "re-prefilling seq #{seq_id} from scratch"
         )
 
@@ -1938,52 +1937,49 @@ defmodule LlamaCppEx.Server do
 
   defp keep_own_cache(state, seq_id, slot, own_match) do
     if own_match < slot.cached_pos do
-      # Trim KV cache beyond the matched prefix. The truncated tail may still be
-      # valuable to another conversation — offer the full state to the RAM cache
-      # before cutting it.
       state = maybe_save_to_ram_cache(state, seq_id, slot)
-
-      # On hybrid `:full` models, restore the matching compact recurrent-state
-      # checkpoint first so the subsequent partial seq_rm succeeds on mem_attn.
-      restored? =
-        if state.seq_rm_kind == :full do
-          case Enum.find(slot.checkpoints, &(&1.pos == own_match)) do
-            %{bin: bin} ->
-              match?(
-                {:ok, _},
-                LlamaCppEx.NIF.state_seq_set_data_ext(
-                  state.ctx.ref,
-                  bin,
-                  seq_id,
-                  @state_flag_partial_only
-                )
-              )
-
-            nil ->
-              false
-          end
-        else
-          true
-        end
-
-      if restored? and LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, own_match, -1) do
-        kept_ckpts = Enum.filter(slot.checkpoints, &(&1.pos <= own_match))
-        {put_in(state.slots[seq_id].checkpoints, kept_ckpts), own_match}
-      else
-        Logger.warning(
-          "LlamaCppEx.Server: partial seq_rm refused for seq #{seq_id} " <>
-            "(trim to #{own_match} of #{slot.cached_pos} cached positions); " <>
-            "re-prefilling from scratch"
-        )
-
-        _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
-        {put_in(state.slots[seq_id].checkpoints, []), 0}
-      end
+      trim_own_cache(state, seq_id, slot, own_match)
     else
-      # Exact-prefix continuation; nothing to trim.
       {state, own_match}
     end
   end
+
+  defp trim_own_cache(state, seq_id, slot, own_match) do
+    if restore_hybrid_checkpoint?(state, seq_id, slot, own_match) and
+         LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, own_match, -1) do
+      kept_ckpts = Enum.filter(slot.checkpoints, &(&1.pos <= own_match))
+      {put_in(state.slots[seq_id].checkpoints, kept_ckpts), own_match}
+    else
+      Logger.warning(
+        "LlamaCppEx.Server: partial seq_rm refused for seq #{seq_id} " <>
+          "(trim to #{own_match} of #{slot.cached_pos} cached positions); " <>
+          "re-prefilling from scratch"
+      )
+
+      _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
+      {put_in(state.slots[seq_id].checkpoints, []), 0}
+    end
+  end
+
+  defp restore_hybrid_checkpoint?(%{seq_rm_kind: :full} = state, seq_id, slot, own_match) do
+    case Enum.find(slot.checkpoints, &(&1.pos == own_match)) do
+      %{bin: bin} ->
+        match?(
+          {:ok, _},
+          LlamaCppEx.NIF.state_seq_set_data_ext(
+            state.ctx.ref,
+            bin,
+            seq_id,
+            @state_flag_partial_only
+          )
+        )
+
+      nil ->
+        false
+    end
+  end
+
+  defp restore_hybrid_checkpoint?(_state, _seq_id, _slot, _own_match), do: true
 
   # A cache-eligible request whose prompt shares only a partial prefix with
   # the slot's cached history usually means the chat template rewrote earlier
@@ -2080,28 +2076,29 @@ defmodule LlamaCppEx.Server do
   # prevent, and here it is live KV rather than a saved blob.
   defp best_donor(state, dst_seq_id, tokens, n_tokens, own_match, cache_prompt?, scope) do
     if cache_prompt? and state.cross_slot_sharing do
-      # Cap at len-1: the last prompt token must be decoded for logits.
       max_reuse = n_tokens - 1
 
       state.slots
       |> Enum.reject(fn {id, slot} -> id == dst_seq_id or slot.cache_scope != scope end)
-      |> Enum.map(fn {id, slot} ->
-        raw = min(Slots.donor_prefix_match(slot, tokens), max_reuse)
-
-        if state.seq_rm_kind == :full do
-          case best_checkpoint_at_or_before(slot.checkpoints, raw) do
-            %{pos: ckpt_pos} = ckpt -> {id, ckpt_pos, ckpt}
-            nil -> {id, 0, nil}
-          end
-        else
-          {id, raw, nil}
-        end
-      end)
+      |> Enum.map(&score_donor_slot(&1, tokens, max_reuse, state.seq_rm_kind))
       |> Enum.max_by(fn {_id, lcp, _ckpt} -> lcp end, fn -> {nil, 0, nil} end)
       |> validate_donor(state, own_match)
     else
       nil
     end
+  end
+
+  defp score_donor_slot({id, slot}, tokens, max_reuse, :full) do
+    raw = min(Slots.donor_prefix_match(slot, tokens), max_reuse)
+
+    case best_checkpoint_at_or_before(slot.checkpoints, raw) do
+      %{pos: ckpt_pos} = ckpt -> {id, ckpt_pos, ckpt}
+      nil -> {id, 0, nil}
+    end
+  end
+
+  defp score_donor_slot({id, slot}, tokens, max_reuse, _seq_rm_kind) do
+    {id, min(Slots.donor_prefix_match(slot, tokens), max_reuse), nil}
   end
 
   defp validate_donor({donor_id, lcp, ckpt}, state, own_match)
@@ -2172,37 +2169,31 @@ defmodule LlamaCppEx.Server do
     if :queue.is_empty(state.queue) or map_size(state.sessions) == 0 do
       state
     else
-      case idle_slots(state) do
-        [] ->
-          state
+      dequeue_session_matches_into(state, idle_slots(state))
+    end
+  end
 
-        idle ->
-          requests = :queue.to_list(state.queue)
+  defp dequeue_session_matches_into(state, []), do: state
 
-          {state, _idle, remaining} =
-            Enum.reduce(requests, {state, idle, []}, fn
-              request, {state, [], rest} ->
-                {state, [], [request | rest]}
+  defp dequeue_session_matches_into(state, idle) do
+    {state, _idle, remaining} =
+      state.queue
+      |> :queue.to_list()
+      |> Enum.reduce({state, idle, []}, &match_queued_session_request/2)
 
-              request, {state, cur_idle, rest} ->
-                case Slots.session_slot_if_idle(
-                       state.sessions,
-                       session_key(request.opts),
-                       cur_idle
-                     ) do
-                  nil ->
-                    {state, cur_idle, [request | rest]}
+    %{state | queue: :queue.from_list(Enum.reverse(remaining))}
+  end
 
-                  seq_id ->
-                    n_tokens = length(request.tokens)
-                    state = assign_queued_request(state, seq_id, request, nil, n_tokens)
-                    next_idle = List.keydelete(cur_idle, seq_id, 0)
-                    {state, next_idle, rest}
-                end
-            end)
+  defp match_queued_session_request(request, {state, [], rest}), do: {state, [], [request | rest]}
 
-          %{state | queue: :queue.from_list(Enum.reverse(remaining))}
-      end
+  defp match_queued_session_request(request, {state, cur_idle, rest}) do
+    case Slots.session_slot_if_idle(state.sessions, session_key(request.opts), cur_idle) do
+      nil ->
+        {state, cur_idle, [request | rest]}
+
+      seq_id ->
+        state = assign_queued_request(state, seq_id, request, nil, length(request.tokens))
+        {state, List.keydelete(cur_idle, seq_id, 0), rest}
     end
   end
 
@@ -2260,73 +2251,76 @@ defmodule LlamaCppEx.Server do
   # right after the NIF returns — one tick earlier than the previous design,
   # which deferred them to the next tick's batch building.
   defp run_forward_pass(state, entries) do
-    # Single pass over slots to collect decode count, active samplers, and
-    # LRU-ordered purgeable idle slots.
-    {n_decode, samplers, purgeable_pairs} =
-      Enum.reduce(state.slots, {0, [], []}, fn {seq_id, slot}, {dec, smpls, purges} ->
-        case slot.state do
-          :idle when slot.cached_pos > 0 ->
-            {dec, smpls, [{slot.t_last_used, seq_id} | purges]}
-
-          :idle ->
-            {dec, smpls, purges}
-
-          :generating when slot.batch_idx >= 0 ->
-            {dec + 1, [{seq_id, slot.sampler.ref} | smpls], purges}
-
-          _active ->
-            {dec, [{seq_id, slot.sampler.ref} | smpls], purges}
-        end
-      end)
-
-    purgeable =
-      case purgeable_pairs do
-        [] -> []
-        [{_t, seq_id}] -> [seq_id]
-        many -> many |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
-      end
-
-    # Phase 3: Fused forward pass + sample (with optional zero-draft speculation)
+    {n_decode, samplers, purgeable} = collect_tick_slot_inputs(state.slots)
     tick_start = System.monotonic_time()
 
-    nif_result =
-      if state.spec_ref != nil do
-        {regular_entries, spec_slots} = split_spec_entries(state, entries)
-
-        if spec_slots == [] do
-          LlamaCppEx.NIF.batch_eval_sample(state.ctx.ref, regular_entries, samplers, purgeable)
-        else
-          LlamaCppEx.NIF.batch_eval_sample_spec(
-            state.ctx.ref,
-            state.spec_ref,
-            regular_entries,
-            spec_slots,
-            samplers,
-            purgeable
-          )
-        end
-      else
-        LlamaCppEx.NIF.batch_eval_sample(state.ctx.ref, entries, samplers, purgeable)
-      end
-
-    case nif_result do
+    case eval_and_sample_batch(state, entries, samplers, purgeable) do
       {:ok, results, purged, n_splits, failed} ->
         tick_end = System.monotonic_time()
-
-        # Phase 4: Apply sampled results, stream pieces, clear tick markers
         state = handle_kv_pressure(state, purged, n_splits)
         state = apply_sample_results(state, results)
         state = fail_overflowed_slots(state, failed)
         {state, active_slots} = clear_batch_indices_and_count_active(state)
 
         emit_tick_telemetry(state, entries, n_decode, active_slots, tick_end - tick_start)
-
-        # Phase 5: Continue
         if active_slots > 0, do: maybe_schedule_tick(state), else: state
 
       {:error, reason} ->
         Logger.error("batch forward pass failed: #{reason}")
         fail_all_active_slots(state, reason)
+    end
+  end
+
+  defp collect_tick_slot_inputs(slots) do
+    {n_decode, samplers, purgeable_pairs} =
+      Enum.reduce(slots, {0, [], []}, &accumulate_tick_slot/2)
+
+    {n_decode, samplers, order_purgeable_seqs(purgeable_pairs)}
+  end
+
+  defp accumulate_tick_slot(
+         {seq_id, %{state: :idle, cached_pos: cp} = slot},
+         {dec, smpls, purges}
+       )
+       when cp > 0,
+       do: {dec, smpls, [{slot.t_last_used, seq_id} | purges]}
+
+  defp accumulate_tick_slot({_seq_id, %{state: :idle}}, acc), do: acc
+
+  defp accumulate_tick_slot(
+         {seq_id, %{state: :generating, batch_idx: idx} = slot},
+         {dec, smpls, purges}
+       )
+       when idx >= 0,
+       do: {dec + 1, [{seq_id, slot.sampler.ref} | smpls], purges}
+
+  defp accumulate_tick_slot({seq_id, slot}, {dec, smpls, purges}),
+    do: {dec, [{seq_id, slot.sampler.ref} | smpls], purges}
+
+  defp order_purgeable_seqs([]), do: []
+  defp order_purgeable_seqs([{_t, seq_id}]), do: [seq_id]
+
+  defp order_purgeable_seqs(many),
+    do: many |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+
+  defp eval_and_sample_batch(%{spec_ref: nil} = state, entries, samplers, purgeable) do
+    LlamaCppEx.NIF.batch_eval_sample(state.ctx.ref, entries, samplers, purgeable)
+  end
+
+  defp eval_and_sample_batch(state, entries, samplers, purgeable) do
+    case split_spec_entries(state, entries) do
+      {regular_entries, []} ->
+        LlamaCppEx.NIF.batch_eval_sample(state.ctx.ref, regular_entries, samplers, purgeable)
+
+      {regular_entries, spec_slots} ->
+        LlamaCppEx.NIF.batch_eval_sample_spec(
+          state.ctx.ref,
+          state.spec_ref,
+          regular_entries,
+          spec_slots,
+          samplers,
+          purgeable
+        )
     end
   end
 
@@ -2427,99 +2421,91 @@ defmodule LlamaCppEx.Server do
 
     {state, _seen} =
       Enum.reduce(results, {state, %{}}, fn {seq_id, token, piece, is_eog}, {state, seen} ->
-        slot = state.slots[seq_id]
-        subsequent? = Map.has_key?(seen, seq_id)
-
         slot =
-          cond do
-            subsequent? ->
-              # A previous speculative token in this same tick was verified and
-              # decoded into KV at `slot.pos`; record it in generated_token_ids
-              # before advancing `pos` and storing the new pending token.
-              %{
-                slot
-                | generated_token_ids: [slot.pending_token | slot.generated_token_ids],
-                  pos: slot.pos + 1
-              }
-
-            slot.state == :prefilling ->
-              checkpoints =
-                if slot.cache_prompt do
-                  maybe_append_checkpoint(state, seq_id, slot.checkpoints, slot.n_prompt_tokens)
-                else
-                  slot.checkpoints
-                end
-
-              if state.spec_ref != nil and not is_eog do
-                # `seq_prompts` holds tokens already in KV (`[0, pos)`); the
-                # newly sampled `token` is held in `pending_token` (= dp.id_last)
-                # and pushed when verified on the next tick.
-                _ =
-                  LlamaCppEx.NIF.speculative_seq_begin(
-                    state.spec_ref,
-                    seq_id,
-                    slot.prompt_tokens
-                  )
-              end
-
-              %{slot | state: :generating, pos: slot.n_prompt_tokens, checkpoints: checkpoints}
-
-            true ->
-              %{slot | pos: slot.pos + 1}
-          end
+          advance_sampled_slot(
+            state,
+            seq_id,
+            state.slots[seq_id],
+            Map.has_key?(seen, seq_id),
+            is_eog
+          )
 
         slot = %{slot | pending_token: token, pending_eog: is_eog}
         slot = if is_eog, do: slot, else: emit_piece(slot, token, piece, now)
-
         {put_in(state.slots[seq_id], slot), Map.put(seen, seq_id, true)}
       end)
 
     state
   end
 
-  # Streams a sampled piece to the slot's subscriber (if any) and folds it
-  # into the slot's accumulated output/counters. Streamed bytes pass through
-  # a per-slot UTF-8 buffer so a codepoint split across tokens is never sent
-  # partially; sync callers accumulate raw pieces (whole result is valid).
-  # Streaming-only requests (`slot.from == nil`) skip accumulating pieces and
-  # token_ids since finish_slot/3 never reads them.
-  defp emit_piece(slot, token, piece, now) do
-    utf8_pending =
-      cond do
-        slot.stream_pid && slot.stream_ref && slot.stream_token_ids ->
-          send(slot.stream_pid, {slot.stream_ref, {:token_id, token}})
-          slot.utf8_pending
-
-        slot.stream_pid && slot.stream_ref ->
-          {out, pending} = UTF8Stream.push(slot.utf8_pending, piece)
-
-          if out != "" do
-            send(slot.stream_pid, {slot.stream_ref, {:token, out}})
-          end
-
-          pending
-
-        true ->
-          slot.utf8_pending
-      end
-
-    accumulated_pieces =
-      if slot.from != nil, do: [piece | slot.accumulated_pieces], else: slot.accumulated_pieces
-
-    token_ids =
-      if slot.from != nil and slot.reply_mode == :full,
-        do: [token | slot.token_ids],
-        else: slot.token_ids
-
+  defp advance_sampled_slot(_state, _seq_id, slot, true, _is_eog) do
     %{
       slot
-      | accumulated_pieces: accumulated_pieces,
-        token_ids: token_ids,
-        utf8_pending: utf8_pending,
+      | generated_token_ids: [slot.pending_token | slot.generated_token_ids],
+        pos: slot.pos + 1
+    }
+  end
+
+  defp advance_sampled_slot(state, seq_id, %{state: :prefilling} = slot, false, is_eog) do
+    checkpoints =
+      if slot.cache_prompt,
+        do: maybe_append_checkpoint(state, seq_id, slot.checkpoints, slot.n_prompt_tokens),
+        else: slot.checkpoints
+
+    maybe_begin_speculative_seq(state.spec_ref, seq_id, slot.prompt_tokens, is_eog)
+    %{slot | state: :generating, pos: slot.n_prompt_tokens, checkpoints: checkpoints}
+  end
+
+  defp advance_sampled_slot(_state, _seq_id, slot, false, _is_eog) do
+    %{slot | pos: slot.pos + 1}
+  end
+
+  defp maybe_begin_speculative_seq(nil, _seq_id, _prompt_tokens, _is_eog), do: :ok
+  defp maybe_begin_speculative_seq(_spec_ref, _seq_id, _prompt_tokens, true), do: :ok
+
+  defp maybe_begin_speculative_seq(spec_ref, seq_id, prompt_tokens, false) do
+    _ = LlamaCppEx.NIF.speculative_seq_begin(spec_ref, seq_id, prompt_tokens)
+    :ok
+  end
+
+  defp emit_piece(slot, token, piece, now) do
+    %{
+      slot
+      | accumulated_pieces: maybe_prepend_piece(slot, piece),
+        token_ids: maybe_prepend_token_id(slot, token),
+        utf8_pending: stream_piece(slot, token, piece),
         tokens_generated: slot.tokens_generated + 1,
         t_first_token: slot.t_first_token || now
     }
   end
+
+  defp stream_piece(
+         %{stream_pid: pid, stream_ref: ref, stream_token_ids: true} = slot,
+         token,
+         _piece
+       )
+       when is_pid(pid) and is_reference(ref) do
+    send(pid, {ref, {:token_id, token}})
+    slot.utf8_pending
+  end
+
+  defp stream_piece(%{stream_pid: pid, stream_ref: ref} = slot, _token, piece)
+       when is_pid(pid) and is_reference(ref) do
+    {out, pending} = UTF8Stream.push(slot.utf8_pending, piece)
+    if out != "", do: send(pid, {ref, {:token, out}})
+    pending
+  end
+
+  defp stream_piece(slot, _token, _piece), do: slot.utf8_pending
+
+  defp maybe_prepend_piece(%{from: nil, accumulated_pieces: acc}, _piece), do: acc
+  defp maybe_prepend_piece(%{accumulated_pieces: acc}, piece), do: [piece | acc]
+
+  defp maybe_prepend_token_id(%{from: from, reply_mode: :full, token_ids: ids}, token)
+       when from != nil,
+       do: [token | ids]
+
+  defp maybe_prepend_token_id(%{token_ids: ids}, _token), do: ids
 
   # Clears batch_idx and counts active slots in one pass over state.slots.
   defp clear_batch_indices_and_count_active(state) do

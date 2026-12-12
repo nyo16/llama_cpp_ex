@@ -315,38 +315,41 @@ defmodule LlamaCppEx.Server.PromptCache do
   end
 
   defp pick_candidate(candidates, tokens, max_reuse, seq_rm_kind) do
-    prompt_blocks =
-      case candidates do
-        [_single] -> nil
-        _many -> if max_reuse >= @block_size, do: build_blocks(tokens), else: nil
-      end
+    prompt_blocks = maybe_build_prompt_blocks(candidates, tokens, max_reuse)
 
     Enum.reduce(candidates, nil, fn entry, best ->
-      raw_lcp = lcp_with_blocks(tokens, prompt_blocks, entry)
-      lcp = min(raw_lcp, max_reuse)
-
-      usable? =
-        lcp > 0 and lcp / entry.len >= @min_keep and
-          (lcp == entry.len or seq_rm_kind != :full)
-
-      cond do
-        not usable? ->
-          best
-
-        best == nil ->
-          {entry, lcp}
-
-        lcp > elem(best, 1) ->
-          {entry, lcp}
-
-        lcp == elem(best, 1) and entry.bytes < elem(best, 0).bytes ->
-          {entry, lcp}
-
-        true ->
-          best
-      end
+      lcp = min(lcp_with_blocks(tokens, prompt_blocks, entry), max_reuse)
+      choose_better_candidate(best, entry, lcp, seq_rm_kind)
     end)
   end
+
+  defp maybe_build_prompt_blocks([_single], _tokens, _max_reuse), do: nil
+
+  defp maybe_build_prompt_blocks(_many, tokens, max_reuse) when max_reuse >= @block_size,
+    do: build_blocks(tokens)
+
+  defp maybe_build_prompt_blocks(_many, _tokens, _max_reuse), do: nil
+
+  defp choose_better_candidate(best, entry, lcp, seq_rm_kind) do
+    if candidate_usable?(entry, lcp, seq_rm_kind) and beats_best?(best, entry, lcp) do
+      {entry, lcp}
+    else
+      best
+    end
+  end
+
+  defp candidate_usable?(entry, lcp, seq_rm_kind) do
+    lcp > 0 and lcp / entry.len >= @min_keep and (lcp == entry.len or seq_rm_kind != :full)
+  end
+
+  defp beats_best?(nil, _entry, _lcp), do: true
+  defp beats_best?({_best_entry, best_lcp}, _entry, lcp) when lcp > best_lcp, do: true
+
+  defp beats_best?({best_entry, best_lcp}, entry, lcp)
+       when lcp == best_lcp and entry.bytes < best_entry.bytes,
+       do: true
+
+  defp beats_best?(_best, _entry, _lcp), do: false
 
   @doc """
   Restores `entry` into an (empty) `seq_id` and trims the unusable tail.
@@ -405,25 +408,22 @@ defmodule LlamaCppEx.Server.PromptCache do
   defp remove_from_index(index, _dropped) when map_size(index) == 0, do: index
 
   defp remove_from_index(index, dropped) do
-    Enum.reduce(dropped, index, fn
-      %{tokens: [first | _], scope: scope} = entry, acc ->
-        key = {scope, first}
-
-        case Map.get(acc, key) do
-          nil ->
-            acc
-
-          bucket ->
-            case Enum.reject(bucket, &same_entry?(&1, entry)) do
-              [] -> Map.delete(acc, key)
-              rest -> Map.put(acc, key, rest)
-            end
-        end
-
-      _entry, acc ->
-        acc
-    end)
+    Enum.reduce(dropped, index, &delete_entry_from_index/2)
   end
+
+  defp delete_entry_from_index(%{tokens: [first | _], scope: scope} = entry, acc) do
+    key = {scope, first}
+
+    case Map.get(acc, key) do
+      nil -> acc
+      bucket -> put_or_delete_bucket(acc, key, Enum.reject(bucket, &same_entry?(&1, entry)))
+    end
+  end
+
+  defp delete_entry_from_index(_entry, acc), do: acc
+
+  defp put_or_delete_bucket(acc, key, []), do: Map.delete(acc, key)
+  defp put_or_delete_bucket(acc, key, rest), do: Map.put(acc, key, rest)
 
   # Builds a tuple of `{hash64, tail_ptr}` for each full `@block_size`-token
   # block, plus a trailing `{:tail, tail_ptr}` entry pointing at the remainder

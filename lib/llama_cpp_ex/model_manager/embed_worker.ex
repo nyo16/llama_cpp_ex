@@ -62,20 +62,21 @@ defmodule LlamaCppEx.ModelManager.EmbedWorker do
     if pooling_type == :none do
       {:reply, Embedding.embed_batch(state.model, texts, opts), state}
     else
-      case ensure_context(state, opts) do
-        {:ok, ctx, state} ->
-          case Embedding.embed_batch(ctx, texts, opts) do
-            {:ok, _} = ok ->
-              {:reply, ok, state}
+      {reply, state} = run_pooled_batch(state, texts, opts)
+      {:reply, reply, state}
+    end
+  end
 
-            {:error, _} ->
-              # Input may exceed cached context's n_ctx; fall back to one-shot.
-              {:reply, Embedding.embed_batch(state.model, texts, opts), state}
-          end
+  defp run_pooled_batch(state, texts, opts) do
+    case ensure_context(state, opts) do
+      {:ok, ctx, state} ->
+        case Embedding.embed_batch(ctx, texts, opts) do
+          {:ok, _} = ok -> {ok, state}
+          {:error, _} -> {Embedding.embed_batch(state.model, texts, opts), state}
+        end
 
-        {:error, reason} ->
-          {:reply, {:error, reason}, state}
-      end
+      {:error, reason} ->
+        {{:error, reason}, state}
     end
   end
 
