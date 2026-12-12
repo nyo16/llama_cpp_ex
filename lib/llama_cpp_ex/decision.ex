@@ -20,7 +20,8 @@ defmodule LlamaCppEx.Decision do
   (`"<arch>.decision.type"`); `model_type/1` reads it. Supported types:
 
     * `:openjev`, `:lev`, `:nimble`, `:pplx_decider`, `:vllm_d3`, `:lfm2_d1`,
-      `:lfm3_d1`, `:lfm3_d1_omni`, `:granite_switch`, `:h2o_lightning` - read
+      `:lfm3_d1`, `:lfm3_d1_omni`, `:granite_switch`, `:h2o_lightning`,
+      `:nvidia_nemotron_decision` - read
       the logits of one label token per option (`:nimble` lists every
       question of the request in each prompt, `:lev` asks each choice twice
       with the options reversed, `:pplx_decider`, `:vllm_d3` and
@@ -39,7 +40,11 @@ defmodule LlamaCppEx.Decision do
       prefill: `:instructions` and `:type` may be left out (`:choice` by
       default), a `:score` takes 1 to 255 levels, `:noul` descriptions are also
       read under `"yes"` and `"no"`, and a state longer than 32000 tokens keeps
-      its first and last 16000.
+      its first and last 16000. `:nvidia_nemotron_decision` is non-causal, reads
+      the model's listed labels at a trailing mask token in one batch, accepts a
+      `nil` state, supports up to 512 questions and up to its label count of
+      `:score` levels, and rejects unknown fields, empty `:choice` keys, or
+      `:choice` questions with fewer than 2 options.
     * `:kev` - scores each option by a dot product of hidden states.
     * `:laya` - a ModernBERT encoder; one score per `[MASK]` marker.
     * `:lfm2_d1_omni` - like `:laya` with another prompt layout: a non-causal
@@ -143,10 +148,11 @@ defmodule LlamaCppEx.Decision do
       `openbmb-minicpm-ocr-jev` type, which scores an OCR text against two
       images and nothing else, is not supported (`model_type/1` returns
       `:unknown`).
-    * Laya, clef, cloudflare-clef-omni, vllm-d3, lfm2-d1-omni, lfm3-d1 and
-      lfm3-d1-omni evaluate the whole prompt in one batch, so it has to fit
-      in `:n_batch` (2048 tokens by default, see `new/2`); vllm-decision2
-      needs the question, its options and the end of the prompt to fit in one.
+    * Laya, clef, cloudflare-clef-omni, vllm-d3, lfm2-d1-omni, lfm3-d1,
+      lfm3-d1-omni and nvidia-nemotron-decision evaluate the whole prompt in one
+      batch, so it has to fit in `:n_batch` (2048 tokens by default, see
+      `new/2`); vllm-decision2 needs the question, its options and the end of
+      the prompt to fit in one.
     * A `%Decision{}` drives one context and is not safe to use from two
       processes at once, like `LlamaCppEx.Context`. Give each process its own,
       or serialize calls through one process.
@@ -174,6 +180,7 @@ defmodule LlamaCppEx.Decision do
           | :vllm_d3
           | :granite_switch
           | :h2o_lightning
+          | :nvidia_nemotron_decision
 
   @type t :: %__MODULE__{
           ref: reference(),
@@ -225,7 +232,8 @@ defmodule LlamaCppEx.Decision do
     "vllm-decision2" => :vllm_decision2,
     "vllm-d3" => :vllm_d3,
     "granite-switch" => :granite_switch,
-    "h2o-lightning" => :h2o_lightning
+    "h2o-lightning" => :h2o_lightning,
+    "nvidia-nemotron-decision" => :nvidia_nemotron_decision
   }
 
   # Mirror upstream's common_init_result and can_share_prompt; decision.cpp
@@ -245,7 +253,7 @@ defmodule LlamaCppEx.Decision do
   # Non-causal models that read logits: the whole prompt goes in one
   # micro-batch (upstream's server_slot::can_split), as for the embedding
   # readers above. lfm3-d1 also has no memory.
-  @one_batch [:vllm_d3, :lfm3_d1, :lfm3_d1_omni]
+  @one_batch [:vllm_d3, :lfm3_d1, :lfm3_d1_omni, :nvidia_nemotron_decision]
 
   @default_n_ctx 4096
   @default_n_batch_embeddings 2048
@@ -284,8 +292,8 @@ defmodule LlamaCppEx.Decision do
       cloudflare-clef-omni and nimble, up to 16 questions for lfm3-d1 and
       lfm3-d1-omni), so a long state needs a larger context.
     * `:n_batch` - Max tokens per batch. For the embedding readers above and
-      for vllm-d3, lfm3-d1 and lfm3-d1-omni it is also the micro-batch size
-      and caps the prompt that can be evaluated at once;
+      for vllm-d3, lfm3-d1, lfm3-d1-omni and nvidia-nemotron-decision it is also
+      the micro-batch size and caps the prompt that can be evaluated at once;
       defaults to `min(n_ctx, #{@default_n_batch_embeddings})` for them and to
       `LlamaCppEx.Context`'s default otherwise.
 

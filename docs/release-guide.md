@@ -542,6 +542,28 @@ server find media markers by searching the rendered prompt instead of
 reading `is_media()` parts; `common/chat.{h,cpp}` are unchanged and the NIF
 still refuses `media_marker` parts, so text-only chat is unaffected.
 
+Re-checked at `65c49a2e2` (b13209+12), covering the 126 commits from
+`de96f03cd`, as a source diff: #1, #2 and #3 are as above.
+`ggml-cpu/CMakeLists.txt` and `ggml-rpc.h` were not touched, so the RPC
+protocol stays 11.0.0 with `GGML_OP_COUNT` 101. The `ggml-rpc.cpp` diff is
+#34302 only (custom ops with client pointers are rejected by the server and
+by client `supports_op`); `ggml_backend_rpc_start_server` still returns
+`void`. The `ggml-cuda.cu` diff is F32 few-row MMVF (#34348) and the
+`internal_async` stream context for in-graph MoE caching (#33963), neither
+near `ggml_backend_cuda_comm_init`. Not re-measured: no Spark for this bump.
+
+`llama.h` adds `llama_model_n_layer_swa`; `llama_model_default_params` and
+`llama_context_default_params` are untouched. `src/llama-vocab.cpp` adds the
+`flint` (#33222) and `bilge` (#34408) pre-tokenizers and `cohere-transcribe-2.0`
+(#34034); `tokenizer_st_partition`, `cache_special_tokens` and the
+BOS/EOS/SEP rules are untouched, so `input_tokenize.cpp` needs nothing.
+#34407 keeps LFM2 logits in embeddings mode and skips the LM head in
+`build_logits` when dense embedding output layers are present (verified on
+`embeddinggemma-2`). The decision port is updated to `65c49a2e2` for
+`COMMON_DECISION_TYPE_NEMOTRON_DECISION` (`nvidia-nemotron-decision`,
+#33620), routing caller text through `caller_text_guard` and
+`tokenize_pieces` (`input_policy::strict`) per prompt part.
+
 | # | Upstream defect | Our workaround | Still needed? |
 |---|---|---|---|
 | 1 | `GGML_NATIVE=ON` makes ggml's `-mcpu=native` probe resolve to **base ARMv8-A** on Cortex-X925/A725 with GCC 13.3 — silently, with a soft CMake warning and exit 0. Costs every `sdot`/`smmla`/SVE kernel. | `LLAMA_CPU_ARM_ARCH` + `LLAMA_CUDA_ARCH` in the `Makefile`, which must be set together. See [DGX Spark](dgx-spark.md) and [Cross-Platform Builds](cross-platform-builds.md). | `scripts/spark/verify-build-flags.sh` on an aarch64 host. If a default build (no `LLAMA_CPU_ARM_ARCH`) now reports non-zero `sdot`/`smmla`, upstream fixed the probe. |

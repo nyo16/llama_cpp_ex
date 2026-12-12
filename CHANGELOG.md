@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.8.80
+
+llama.cpp bumped from `de96f03cd` to `65c49a2e2` (126 commits, `b13209+12`).
+
+- **Decisions**: adds `:nvidia_nemotron_decision` (`"nvidia-nemotron-decision"`,
+  NVIDIA Nemotron 3.5 Decision 8B, #33620) to `LlamaCppEx.Decision`. It runs as
+  a non-causal one-batch model reading option logits at a trailing mask token,
+  with caller text guarded against special-token injection.
+- **Models**: adds Dspark Spark2.5 (#34316) and Cohere Transcribe 2.0 (#34034),
+  renames Kolibri to Bienenelfe (#34301), fixes Llama 4 all-RoPE layouts via
+  `rope_pattern` (#33758), keeps LFM2 logits in embeddings mode while skipping
+  the LM head for dense embedding models (#34407), optimizes DeepSeek 4.1
+  prompt processing (#33578), and improves Qwen4Exp QSA attention (#33007),
+  PLE depthwise conv (#34164), and fused QKV (#33853).
+- **MoE cache & memory**: MoE expert cache lookup/fill now executes within the
+  compute graph (#33963) and supports Direct I/O including on macOS (#34038,
+  #34226). Apple platforms return freed state blobs immediately via
+  `mmap`/`munmap` (#34106). The backend scheduler grows in place without
+  recreation (#34398) and uses separate host weight copies per split (#33256).
+- **Speculative decoding**: DFlash adds SWA Bounded Replay and optional
+  attention biases (#34254).
+- **Chat templates & tokenizers**: Jinja supports empty and trailing-comma
+  tuple literals (#34382) and parses `int` filter strings like Jinja2 (#33880).
+  Adds non-backtracking `flint` (#33222) and `bilge` (#34408) pre-tokenizers.
+- **RPC**: the protocol stays 11.0.0. Custom ops (`GGML_OP_CUSTOM`,
+  `GGML_OP_MAP_CUSTOM*`) are rejected on the server and client `supports_op`
+  instead of passing client pointers across hosts (#34302).
+- **Metal & CUDA**: Metal rejects `NORM` fusion when an intermediate is reused
+  (#34108) and fixes `argmax` on all-neg-inf rows (#33974, also CUDA/WebGPU).
+  CUDA adds F32 few-row MMVF (#34348), hyper-connection and Inkling 2
+  relative-position bias fusions (#34052, #33726), BF16 DSV4 HC ops (#34062),
+  and warp/fusion fixes (#34212, #34163, #34089, #34098, #32921).
+
 ## v0.8.79
 
 llama.cpp bumped from `8e821c729` to `de96f03cd` (60 commits).
