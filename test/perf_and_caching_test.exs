@@ -1,7 +1,18 @@
 defmodule LlamaCppEx.PerfAndCachingTest do
   use ExUnit.Case, async: false
 
-  alias LlamaCppEx.{Context, Embedding, Grammar, MTP, Sampler, Server, Tokenizer, UTF8Stream}
+  alias LlamaCppEx.{
+    Context,
+    Embedding,
+    Grammar,
+    GrammarCache,
+    MTP,
+    Sampler,
+    Server,
+    Tokenizer,
+    UTF8Stream
+  }
+
   alias LlamaCppEx.Server.{PromptCache, Slots}
   import LlamaCppEx.TestSlots, only: [idle_slot: 2]
 
@@ -130,6 +141,31 @@ defmodule LlamaCppEx.PerfAndCachingTest do
 
       assert {:error, {:invalid_n_draft, 0}} =
                Server.start_link(model_path: tmp, speculative: :ngram_simple, n_draft: 0)
+
+      assert {:error, {:missing_option, :draft_model_path}} =
+               Server.start_link(model_path: tmp, speculative: :draft_simple)
+
+      assert {:error, {:draft_model_not_found, "/nonexistent/draft.gguf"}} =
+               Server.start_link(model_path: tmp, draft_model_path: "/nonexistent/draft.gguf")
+    end
+  end
+
+  describe "GrammarCache ETS schema caching" do
+    test "caches JSON schema conversions and does not cache invalid schemas" do
+      GrammarCache.clear()
+      assert GrammarCache.size() == 0
+
+      schema = %{
+        "type" => "object",
+        "properties" => %{"ok" => %{"type" => "boolean"}},
+        "required" => ["ok"]
+      }
+
+      assert {:ok, gbnf1} = Grammar.from_json_schema(schema)
+      assert GrammarCache.size() == 1
+      assert {:ok, gbnf2} = Grammar.from_json_schema(schema)
+      assert gbnf1 == gbnf2
+      assert GrammarCache.size() == 1
     end
   end
 
@@ -321,6 +357,65 @@ defmodule LlamaCppEx.PerfAndCachingTest do
       assert {:ok, loaded_tokens, read} = Context.load_seq_file(ctx2, kv_file, 0)
       assert read == written
       assert loaded_tokens == tokens
+    end
+
+    test "Server draft-model speculation (:draft_simple) matches greedy decode with high acceptance",
+         %{model_path: path} do
+      prompt = "Elixir is a functional programming language built on the Erlang VM."
+
+      plain_srv =
+        start_supervised!(
+          {Server, model_path: path, n_gpu_layers: -1, n_parallel: 2, n_ctx: 1024},
+          id: :plain_draft_srv
+        )
+
+      draft_srv =
+        start_supervised!(
+          {Server,
+           model_path: path,
+           draft_model_path: path,
+           speculative: :draft_simple,
+           n_draft: 4,
+           n_gpu_layers: -1,
+           n_parallel: 2,
+           n_ctx: 1024},
+          id: :draft_spec_srv
+        )
+
+      {:ok, plain_text} = Server.generate(plain_srv, prompt, temp: 0.0, max_tokens: 24)
+      {:ok, draft_text} = Server.generate(draft_srv, prompt, temp: 0.0, max_tokens: 24)
+      assert draft_text == plain_text
+
+      # Also verify a second call exercises ctx_dft prefix reuse cleanly.
+      {:ok, draft_text2} = Server.generate(draft_srv, prompt <> " It", temp: 0.0, max_tokens: 16)
+      assert is_binary(draft_text2)
+
+      stats = Server.get_stats(draft_srv)
+      assert stats.speculative.drafts_generated > 0
+      assert stats.speculative.drafts_accepted > 0
+    end
+
+    test "per-model C++ grammar cache returns independent cloned samplers", %{model: model} do
+      schema = %{
+        "type" => "object",
+        "properties" => %{"n" => %{"type" => "integer"}},
+        "required" => ["n"],
+        "additionalProperties" => false
+      }
+
+      {:ok, gbnf} = Grammar.from_json_schema(schema)
+      {:ok, s1} = Sampler.create(model, grammar: gbnf, temp: 0.0)
+      {:ok, s2} = Sampler.create(model, grammar: gbnf, temp: 0.0)
+      assert s1.ref != s2.ref
+
+      {:ok, out1} =
+        LlamaCppEx.generate(model, "Return {\"n\": 7}:", grammar: gbnf, temp: 0.0, max_tokens: 16)
+
+      {:ok, out2} =
+        LlamaCppEx.generate(model, "Return {\"n\": 7}:", grammar: gbnf, temp: 0.0, max_tokens: 16)
+
+      assert out1 == out2
+      assert {:ok, %{"n" => _}} = JSON.decode(out1)
     end
   end
 

@@ -66,7 +66,7 @@ defmodule LlamaCppEx.ModelManager do
 
   require Logger
 
-  alias LlamaCppEx.ModelManager.{Budget, Entry, ModelIO}
+  alias LlamaCppEx.ModelManager.{Budget, EmbedWorker, Entry, ModelIO}
 
   @table :llama_cpp_ex_models
   @lru :llama_cpp_ex_models_lru
@@ -306,21 +306,120 @@ defmodule LlamaCppEx.ModelManager do
   Routes an embedding request to model `id` (or `:default`).
 
   The model must have been loaded with `:embed` in its `:capabilities` (which
-  forces `:direct` mode).
+  forces `:direct` mode). Reuses a persistent embedding context per model so
+  repeated calls avoid reallocating GPU/CPU buffers.
   """
-  @spec embed(id(), String.t(), keyword()) :: {:ok, [float()]} | {:error, term()}
+  @spec embed(id(), String.t(), keyword()) :: {:ok, [float()] | binary()} | {:error, term()}
   def embed(id, text, opts \\ []) do
     case route(id) do
       {:ok, {:direct, model, e}} ->
         if :embed in e.capabilities do
           touch(e.id)
-          LlamaCppEx.Embedding.embed(model, text, opts)
+
+          if is_pid(e.embed_worker_pid) and Process.alive?(e.embed_worker_pid) do
+            EmbedWorker.embed(e.embed_worker_pid, text, opts)
+          else
+            LlamaCppEx.Embedding.embed(model, text, opts)
+          end
         else
           {:error, :not_embedding_model}
         end
 
       {:ok, {:server, _pid, _e}} ->
         {:error, :not_embedding_model}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Routes a batched embedding request to model `id` (or `:default`).
+
+  Reuses the model's persistent embedding context and parallelizes tokenization.
+  """
+  @spec embed_batch(id(), [String.t()], keyword()) ::
+          {:ok, [[float()] | binary()]} | {:error, term()}
+  def embed_batch(id, texts, opts \\ []) when is_list(texts) do
+    case route(id) do
+      {:ok, {:direct, model, e}} ->
+        if :embed in e.capabilities do
+          touch(e.id)
+
+          if is_pid(e.embed_worker_pid) and Process.alive?(e.embed_worker_pid) do
+            EmbedWorker.embed_batch(e.embed_worker_pid, texts, opts)
+          else
+            LlamaCppEx.Embedding.embed_batch(model, texts, opts)
+          end
+        else
+          {:error, :not_embedding_model}
+        end
+
+      {:ok, {:server, _pid, _e}} ->
+        {:error, :not_embedding_model}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Pre-warms a prompt prefix into a server-backed model's KV cache.
+
+  Delegates to `LlamaCppEx.Server.warm_prefix/3`. Returns
+  `{:error, :not_server_backed}` for `:direct` models.
+  """
+  @spec warm_prefix(id(), String.t() | [integer()], keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def warm_prefix(id, prompt_or_tokens, opts \\ []) do
+    case route(id) do
+      {:ok, {:server, pid, e}} ->
+        touch(e.id)
+        LlamaCppEx.Server.warm_prefix(pid, prompt_or_tokens, opts)
+
+      {:ok, {:direct, _model, _e}} ->
+        {:error, :not_server_backed}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Persists an idle slot's KV cache from a server-backed model to disk.
+
+  Delegates to `LlamaCppEx.Server.save_slot_cache/4`.
+  """
+  @spec save_slot_cache(id(), non_neg_integer(), Path.t(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def save_slot_cache(id, seq_id, path, opts \\ []) do
+    case route(id) do
+      {:ok, {:server, pid, e}} ->
+        touch(e.id)
+        LlamaCppEx.Server.save_slot_cache(pid, seq_id, path, opts)
+
+      {:ok, {:direct, _model, _e}} ->
+        {:error, :not_server_backed}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Loads a persisted KV cache file into an idle slot on a server-backed model.
+
+  Delegates to `LlamaCppEx.Server.load_slot_cache/3`.
+  """
+  @spec load_slot_cache(id(), Path.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def load_slot_cache(id, path, opts \\ []) do
+    case route(id) do
+      {:ok, {:server, pid, e}} ->
+        touch(e.id)
+        LlamaCppEx.Server.load_slot_cache(pid, path, opts)
+
+      {:ok, {:direct, _model, _e}} ->
+        {:error, :not_server_backed}
 
       {:error, _} = err ->
         err
@@ -688,9 +787,28 @@ defmodule LlamaCppEx.ModelManager do
         {entry, %{state | monitors: Map.put(state.monitors, ref, id)}}
 
       {:direct, model} ->
-        {struct!(Entry, [mode: :direct, model: model] ++ base), state}
+        embed_worker_pid = maybe_start_embed_worker(model, capabilities, opts)
+
+        {struct!(
+           Entry,
+           [mode: :direct, model: model, embed_worker_pid: embed_worker_pid] ++ base
+         ), state}
     end
   end
+
+  defp maybe_start_embed_worker(%LlamaCppEx.Model{ref: ref} = model, capabilities, opts)
+       when is_reference(ref) do
+    if :embed in capabilities do
+      case EmbedWorker.start_link(model, opts) do
+        {:ok, pid} -> pid
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp maybe_start_embed_worker(_model, _capabilities, _opts), do: nil
 
   defp placement_total(%{ram: ram, vram: vram}), do: ram + Enum.sum(Map.values(vram))
 
@@ -701,6 +819,11 @@ defmodule LlamaCppEx.ModelManager do
           if ref, do: Process.demonitor(ref, [:flush])
           _ = state.io.stop_server(pid)
           %{state | monitors: Map.delete(state.monitors, ref)}
+
+        %Entry{mode: :direct, embed_worker_pid: pid} when is_pid(pid) ->
+          Process.unlink(pid)
+          if Process.alive?(pid), do: GenServer.stop(pid, :normal, 5_000)
+          state
 
         _ ->
           state

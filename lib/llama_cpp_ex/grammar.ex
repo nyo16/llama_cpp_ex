@@ -36,8 +36,10 @@ defmodule LlamaCppEx.Grammar do
   """
   @spec from_json_schema(map()) :: {:ok, String.t()} | {:error, String.t()}
   def from_json_schema(schema) when is_map(schema) do
-    json_str = JSON.encode!(schema)
-    LlamaCppEx.NIF.json_schema_to_grammar_nif(json_str)
+    LlamaCppEx.GrammarCache.fetch_or_compute(schema, fn ->
+      json_str = JSON.encode!(schema)
+      LlamaCppEx.NIF.json_schema_to_grammar_nif(json_str)
+    end)
   end
 
   @doc """

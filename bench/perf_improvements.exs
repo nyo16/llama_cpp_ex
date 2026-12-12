@@ -523,4 +523,98 @@ IO.puts(
   "  UTF8Stream.push/2 (10,000 ASCII tokens): #{PerfBench.fmt_us(utf8_ascii_us)} (#{Float.round(utf8_ascii_us / 10_000, 3)} µs/token)"
 )
 
+# ---------------------------------------------------------------------------
+# 7. GrammarCache (ETS JSON Schema -> GBNF) & C++ Compiled-Grammar LRU Clone
+# ---------------------------------------------------------------------------
+PerfBench.section("7. GrammarCache (JSON Schema ETS + C++ Per-Model Grammar LRU)")
+
+complex_schema = %{
+  "type" => "object",
+  "properties" => %{
+    "title" => %{"type" => "string"},
+    "author" => %{
+      "type" => "object",
+      "properties" => %{"name" => %{"type" => "string"}, "email" => %{"type" => "string"}},
+      "required" => ["name", "email"]
+    },
+    "items" => %{
+      "type" => "array",
+      "items" => %{
+        "type" => "object",
+        "properties" => %{
+          "id" => %{"type" => "integer"},
+          "label" => %{"type" => "string"},
+          "score" => %{"type" => "number"},
+          "active" => %{"type" => "boolean"}
+        },
+        "required" => ["id", "label", "score", "active"]
+      }
+    }
+  },
+  "required" => ["title", "author", "items"],
+  "additionalProperties" => false
+}
+
+LlamaCppEx.GrammarCache.clear()
+
+{schema_cold_us, {:ok, complex_gbnf}} =
+  PerfBench.measure_us(fn -> Grammar.from_json_schema(complex_schema) end, 1)
+
+{schema_warm_us, {:ok, _}} =
+  PerfBench.measure_us(fn -> Grammar.from_json_schema(complex_schema) end, 200)
+
+IO.puts(
+  "  Grammar.from_json_schema/1:  cold #{PerfBench.fmt_us(schema_cold_us)} vs ETS hit #{PerfBench.fmt_us(schema_warm_us)} (#{Float.round(schema_cold_us / max(schema_warm_us, 0.1), 1)}x faster)"
+)
+
+{:ok, fresh_qwen} = Model.load(qwen_path, n_gpu_layers: -1)
+
+{smpl_cold_us, {:ok, _}} =
+  PerfBench.measure_us(
+    fn -> LlamaCppEx.Sampler.create(fresh_qwen, grammar: complex_gbnf, temp: 0.0) end,
+    1
+  )
+
+{smpl_warm_us, {:ok, _}} =
+  PerfBench.measure_us(
+    fn -> LlamaCppEx.Sampler.create(fresh_qwen, grammar: complex_gbnf, temp: 0.0) end,
+    100
+  )
+
+IO.puts(
+  "  Sampler.create (grammar):    cold compile #{PerfBench.fmt_us(smpl_cold_us)} vs C++ clone hit #{PerfBench.fmt_us(smpl_warm_us)} (#{Float.round(smpl_cold_us / max(smpl_warm_us, 0.1), 1)}x faster)"
+)
+
+# ---------------------------------------------------------------------------
+# 8. Long-Context KV Cache Quantization (:f16 vs :q8_0, ~4000-token context)
+# ---------------------------------------------------------------------------
+PerfBench.section("8. Long-Context KV Cache Quantization (Qwen3-0.6B, ~4,000-tok context)")
+
+long_4k = String.duplicate(base_para <> "\n", 110) <> "Summarize the key architectural points:"
+{:ok, toks_4k} = Tokenizer.encode(qwen, long_4k)
+
+for {label, kv_opts} <- [
+      {"KV f16  (type_k: :f16,  type_v: :f16 )",
+       [type_k: :f16, type_v: :f16, flash_attn: :enabled]},
+      {"KV q8_0 (type_k: :q8_0, type_v: :q8_0)",
+       [type_k: :q8_0, type_v: :q8_0, flash_attn: :enabled]}
+    ] do
+  {:ok, ctx} =
+    Context.create(
+      qwen,
+      [n_ctx: 4608, n_batch: 2048, n_outputs_max: 1, n_outputs_max_per_seq: 1] ++ kv_opts
+    )
+
+  {:ok, smpl} = LlamaCppEx.Sampler.create(qwen, temp: 0.0)
+  :ok = Context.decode(ctx, Enum.drop(toks_4k, -1))
+  last_tok = List.last(toks_4k)
+
+  {dec_us, {:ok, _}} =
+    PerfBench.measure_us(fn -> Context.generate(ctx, smpl, [last_tok], max_tokens: 64) end, 1)
+
+  IO.puts(
+    "  #{label} (#{length(toks_4k)} prompt tok): 64 decode tok in #{PerfBench.fmt_ms(dec_us)} (#{Float.round(64 * 1_000_000 / dec_us, 1)} tok/s)"
+  )
+end
+
 IO.puts("\nDone.")

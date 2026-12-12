@@ -1448,6 +1448,62 @@ static llama_sampler* make_grammar_sampler(
     return grammar;
 }
 
+static std::string grammar_cache_key(
+    const std::string& grammar_str,
+    const std::string& grammar_root,
+    bool lazy,
+    const std::vector<std::string>& trigger_patterns,
+    const std::vector<int64_t>& trigger_tokens,
+    const std::vector<int64_t>& prefill)
+{
+    std::string key;
+    key.reserve(grammar_str.size() + grammar_root.size() + 64);
+    auto append_str = [&](const std::string& s) {
+        size_t len = s.size();
+        key.append(reinterpret_cast<const char*>(&len), sizeof(len));
+        key.append(s);
+    };
+    key.push_back(lazy ? '1' : '0');
+    append_str(grammar_root);
+    append_str(grammar_str);
+    size_t n_pat = trigger_patterns.size();
+    key.append(reinterpret_cast<const char*>(&n_pat), sizeof(n_pat));
+    for (const auto& p : trigger_patterns) append_str(p);
+    size_t n_tok = trigger_tokens.size();
+    key.append(reinterpret_cast<const char*>(&n_tok), sizeof(n_tok));
+    if (n_tok > 0) {
+        key.append(reinterpret_cast<const char*>(trigger_tokens.data()), n_tok * sizeof(int64_t));
+    }
+    size_t n_pre = prefill.size();
+    key.append(reinterpret_cast<const char*>(&n_pre), sizeof(n_pre));
+    if (n_pre > 0) {
+        key.append(reinterpret_cast<const char*>(prefill.data()), n_pre * sizeof(int64_t));
+    }
+    return key;
+}
+
+static llama_sampler* get_or_compile_grammar_sampler(
+    LlamaModel& model,
+    const std::string& grammar_str,
+    const std::string& grammar_root,
+    bool lazy,
+    const std::vector<std::string>& trigger_patterns,
+    const std::vector<int64_t>& trigger_tokens,
+    const std::vector<int64_t>& prefill)
+{
+    std::string key = grammar_cache_key(
+        grammar_str, grammar_root, lazy, trigger_patterns, trigger_tokens, prefill);
+    if (llama_sampler* cloned = model.lookup_grammar_clone(key)) {
+        return cloned;
+    }
+    llama_sampler* compiled = make_grammar_sampler(
+        model.vocab(), grammar_str, grammar_root, lazy, trigger_patterns, trigger_tokens, prefill);
+    if (compiled) {
+        model.cache_grammar_template(std::move(key), compiled);
+    }
+    return compiled;
+}
+
 std::variant<fine::Ok<fine::ResourcePtr<LlamaSampler>>, fine::Error<fine::Atom>>
 sampler_init(
     ErlNifEnv* env,
@@ -1485,8 +1541,8 @@ sampler_init(
     // validation bypass rather than a cosmetic degradation.
     llama_sampler* grammar = nullptr;
     if (!grammar_str.empty()) {
-        grammar = make_grammar_sampler(model->vocab(), grammar_str, grammar_root, grammar_lazy,
-                                       trigger_patterns, trigger_tokens, grammar_prefill);
+        grammar = get_or_compile_grammar_sampler(*model, grammar_str, grammar_root, grammar_lazy,
+                                                 trigger_patterns, trigger_tokens, grammar_prefill);
         if (!grammar) {
             return fine::Error(atoms::invalid_grammar);
         }
@@ -3254,8 +3310,8 @@ speculative_init_ex(
 }
 LLAMA_NIF(speculative_init_ex, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
-// Primes a sequence's speculative prompt history (for multi-seq Server
-// self-speculation). Bounded by valid_seq_id.
+// Primes a sequence's speculative prompt history (and syncs ctx_dft's KV cache
+// with prefix reuse when a draft model is attached). Bounded by valid_seq_id.
 std::variant<fine::Ok<>, fine::Error<fine::Atom>>
 speculative_seq_begin(
     ErlNifEnv* env,
@@ -3267,16 +3323,63 @@ speculative_seq_begin(
         static_cast<uint32_t>(seq_id) >= spec_res->n_seq) {
         return fine::Error(atoms::invalid_seq_id);
     }
-    auto& prompt = spec_res->seq_prompts[static_cast<size_t>(seq_id)];
+    auto& sp = *spec_res;
+    const size_t sid = static_cast<size_t>(seq_id);
+    const auto lsid = static_cast<llama_seq_id>(seq_id);
+    auto& prompt = sp.seq_prompts[sid];
     prompt.clear();
     prompt.reserve(token_ids.size() + 64);
     for (int64_t t : token_ids) {
         prompt.push_back(static_cast<llama_token>(t));
     }
-    common_speculative_begin(spec_res->spec, static_cast<llama_seq_id>(seq_id), prompt);
+
+    if (sp.has_ctx_dft) {
+        llama_context* ctx_dft = sp.ctx_dft->ctx;
+        llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+        auto& cached = sp.dft_cached[sid];
+
+        size_t lcp = 0;
+        while (lcp < prompt.size() && lcp < cached.size() && prompt[lcp] == cached[lcp]) {
+            ++lcp;
+        }
+
+        bool reused = false;
+        if (lcp > 0) {
+            llama_pos pos_max = llama_memory_seq_pos_max(mem_dft, lsid);
+            if (pos_max + 1 == static_cast<llama_pos>(lcp)) {
+                reused = true;
+            } else if (pos_max + 1 > static_cast<llama_pos>(lcp)) {
+                reused = llama_memory_seq_rm(mem_dft, lsid, static_cast<llama_pos>(lcp), -1);
+            }
+        }
+        if (!reused) {
+            llama_memory_seq_rm(mem_dft, lsid, -1, -1);
+            lcp = 0;
+        }
+
+        if (lcp < prompt.size()) {
+            common_batch spec_batch(sp.ctx_tgt->ctx);
+            const size_t n_batch = static_cast<size_t>(llama_n_batch(ctx_dft));
+            for (size_t i = lcp; i < prompt.size(); i += n_batch) {
+                const size_t n = std::min(prompt.size() - i, n_batch);
+                spec_batch.clear();
+                for (size_t j = 0; j < n; ++j) {
+                    spec_batch.add(prompt[i + j], static_cast<llama_pos>(i + j), lsid, false);
+                }
+                if (!common_speculative_process(sp.spec, spec_batch)) {
+                    llama_memory_seq_rm(mem_dft, lsid, -1, -1);
+                    cached.clear();
+                    break;
+                }
+            }
+        }
+        cached = prompt;
+    }
+
+    common_speculative_begin(sp.spec, lsid, prompt);
     return fine::Ok();
 }
-LLAMA_NIF(speculative_seq_begin, 0);
+LLAMA_NIF(speculative_seq_begin, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
 // Fused continuous-batch forward pass + zero-draft speculative verification for
 // LlamaCppEx.Server.
@@ -3355,6 +3458,7 @@ batch_eval_sample_spec(
     }
 
     auto& sp = *spec_res;
+    llama_context* ctx_dft = sp.has_ctx_dft ? sp.ctx_dft->ctx : nullptr;
     const size_t n_slots = spec_slots.size();
     std::vector<std::vector<llama_token>> drafts_per_slot(n_slots);
     const int32_t n_batch_cap = batch.n_batch();
@@ -3366,6 +3470,13 @@ batch_eval_sample_spec(
             : 0;
 
     // 1. Draft for every eligible spec slot in one common_speculative_draft call.
+    if (ctx_dft) {
+        llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+        for (const auto& [seq_id, _pt, pos, _rem] : spec_slots) {
+            llama_memory_seq_rm(mem_dft, static_cast<llama_seq_id>(seq_id),
+                                static_cast<llama_pos>(pos), -1);
+        }
+    }
     bool any_drafting = false;
     if (max_draft_each > 0) {
         for (size_t s = 0; s < n_slots; s++) {
@@ -3404,6 +3515,10 @@ batch_eval_sample_spec(
         size_t n_verify;
     };
     std::vector<SpecSpan> spans(n_slots);
+    std::optional<common_batch> spec_batch;
+    if (ctx_dft) {
+        spec_batch.emplace(ctx->ctx);
+    }
     size_t cur_batch_idx = entries.size();
     for (size_t s = 0; s < n_slots; s++) {
         const auto& [seq_id, pending_tok, pos, remaining] = spec_slots[s];
@@ -3412,18 +3527,36 @@ batch_eval_sample_spec(
         spans[s] = {cur_batch_idx, n_verify};
         for (size_t j = 0; j < n_verify; j++) {
             const llama_token tok = j == 0 ? static_cast<llama_token>(pending_tok) : drafts[j - 1];
-            if (auto e = batch.add(tok, static_cast<llama_pos>(pos + static_cast<int64_t>(j)),
-                                   static_cast<llama_seq_id>(seq_id), true)) {
+            const llama_pos p = static_cast<llama_pos>(pos + static_cast<int64_t>(j));
+            const auto lsid = static_cast<llama_seq_id>(seq_id);
+            if (auto e = batch.add(tok, p, lsid, true)) {
                 return fine::Error(decode_error("batch_eval_sample_spec", -1, *e));
+            }
+            if (spec_batch) {
+                spec_batch->add(tok, p, lsid, true);
             }
         }
         cur_batch_idx += n_verify;
+    }
+
+    if (ctx_dft) {
+        llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+        for (const auto& [seq_id, _pt, pos, _rem] : spec_slots) {
+            llama_memory_seq_rm(mem_dft, static_cast<llama_seq_id>(seq_id),
+                                static_cast<llama_pos>(pos), -1);
+        }
     }
 
     int ret = decode_tracked(*ctx, batch);
     while (ret == 1 && purge_idx < purgeable_seq_ids.size()) {
         auto victim = static_cast<llama_seq_id>(purgeable_seq_ids[purge_idx++]);
         llama_memory_seq_rm(llama_get_memory(ctx->ctx), victim, -1, -1);
+        if (ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), victim, -1, -1);
+            if (victim >= 0 && static_cast<uint32_t>(victim) < sp.n_seq) {
+                sp.dft_cached[static_cast<size_t>(victim)].clear();
+            }
+        }
         purged.push_back(victim);
         ret = decode_tracked(*ctx, batch);
     }
@@ -3442,13 +3575,23 @@ batch_eval_sample_spec(
         if (rc != 0) {
             return fine::Error(decode_error("batch_eval_sample_spec", rc, err));
         }
-        // Keep seq_prompts synced with fallback results: pending_tok was just
-        // decoded into KV for each spec slot, and the newly sampled token stays
-        // pending for next tick (not pushed yet).
+        // Keep seq_prompts (and ctx_dft if attached) synced with fallback.
+        if (ctx_dft) {
+            common_batch fb_batch(ctx->ctx);
+            for (const auto& [s_sid, pending_tok, pos, _r] : spec_slots) {
+                fb_batch.add(static_cast<llama_token>(pending_tok), static_cast<llama_pos>(pos),
+                             static_cast<llama_seq_id>(s_sid), true);
+            }
+            common_speculative_process(sp.spec, fb_batch);
+        }
         for (const auto& [s_sid, pending_tok, _p, _r] : spec_slots) {
             if (s_sid >= 0 && static_cast<uint32_t>(s_sid) < sp.n_seq) {
                 sp.seq_prompts[static_cast<size_t>(s_sid)].push_back(
                     static_cast<llama_token>(pending_tok));
+                if (ctx_dft) {
+                    sp.dft_cached[static_cast<size_t>(s_sid)].push_back(
+                        static_cast<llama_token>(pending_tok));
+                }
             }
         }
         return fine::Ok(std::move(results), std::move(purged), n_splits, std::move(failed));
@@ -3456,6 +3599,10 @@ batch_eval_sample_spec(
 
     if (ret != 0) {
         return fine::Error(decode_error("batch_eval_sample_spec", ret, ""));
+    }
+
+    if (spec_batch) {
+        common_speculative_process(sp.spec, *spec_batch);
     }
 
     char buf[1024];
@@ -3538,8 +3685,15 @@ batch_eval_sample_spec(
                                   static_cast<uint16_t>(n_accepted_drafts));
 
         if (n_kv_valid < span.n_verify) {
-            llama_memory_seq_rm(mem, static_cast<llama_seq_id>(seq_id),
-                                static_cast<llama_pos>(pos + static_cast<int64_t>(n_kv_valid)), -1);
+            const auto trim_pos = static_cast<llama_pos>(pos + static_cast<int64_t>(n_kv_valid));
+            llama_memory_seq_rm(mem, static_cast<llama_seq_id>(seq_id), trim_pos, -1);
+            if (ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), static_cast<llama_seq_id>(seq_id),
+                                    trim_pos, -1);
+            }
+        }
+        if (ctx_dft) {
+            sp.dft_cached[static_cast<size_t>(seq_id)] = prompt;
         }
     }
 

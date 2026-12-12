@@ -158,6 +158,16 @@ defmodule LlamaCppEx.Context do
       `llama_context_params.ctx_other`. Optional; omitted or `nil` is
       `nullptr`. `gemma4-assistant` requires it at construction. `MTP.init/2`
       always sets it on the draft.
+    * `:n_outputs_max` - Cap on total output logit rows allocated per forward
+      pass (`0` uses llama.cpp's default). Sizing this tightly (e.g. `1` for
+      single-sequence generation or `n_parallel` for a server) avoids allocating
+      hundreds of megabytes of unused logits on large-vocabulary models.
+    * `:n_outputs_max_per_seq` - Cap on output logit rows per sequence (`0` uses
+      llama.cpp's default).
+    * `:moe_cache_size` - MoE expert cache size in bytes (`0` disables / uses
+      default).
+    * `:moe_cache_cpu_share` - Fraction of the MoE expert cache kept on CPU
+      (`0.0` default).
 
   """
   @spec create(LlamaCppEx.Model.t(), keyword()) :: {:ok, t()} | {:error, String.t()}

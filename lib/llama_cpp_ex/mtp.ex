@@ -66,22 +66,21 @@ defmodule LlamaCppEx.MTP do
   > net slowdown. `stats/1`'s `timing_us.ckpt` is that save/restore, and stays
   > zero unless `n_draft` exceeds the snapshots.
 
-  Upstream currently requires `n_parallel = 1` for MTP. This module reflects
-  that — a single MTP session decodes one sequence at a time. Reuse the same
-  `%MTP{}` value across calls to `stream/3` / `generate/3` to avoid rebuilding
-  the contexts; KV caches are cleared on each call. Calls on one session run
-  one after another: a call made while another is still decoding, including a
-  stream abandoned early (`Enum.take/2`, an exception) whose loop has not yet
-  noticed its cancel flag, waits for it to finish. The wait after an abandoned
-  stream is at most one draft-and-verify iteration.
+  Reuse the same `%MTP{}` value across calls to `stream/3` / `generate/3` to
+  avoid rebuilding the contexts and to reuse shared prompt prefixes in KV
+  automatically across turns. Calls on one session run one after another: a call
+  made while another is still decoding, including a stream abandoned early
+  (`Enum.take/2`, an exception) whose loop has not yet noticed its cancel flag,
+  waits for it to finish. The wait after an abandoned stream is at most one
+  draft-and-verify iteration.
 
-  MTP is the only speculative type this binding exposes. Upstream llama.cpp
-  also implements EAGLE-3, DFlash (block-diffusion drafting), n-gram
-  self-speculation and combinations of them behind the same
-  `common_speculative` API; the NIF pins the MTP type, so `--spec-default`-style
-  stacking of n-gram speculation on top of MTP is not reachable from here. See
-  the "Speculative decoding" section of the README for the current status of
-  DFlash on Apple Silicon.
+  In addition to `:mtp`, `:dflash`, `:dflash2`, `:lilicorr`, `:dspark`,
+  `:eagle3`, and `:draft_simple`, `init/2` supports zero-draft n-gram
+  self-speculation (`:ngram_simple`, `:ngram_map_k`, `:ngram_map_k4v`,
+  `:ngram_mod`, `:ngram_cache`) as well as stacked lists (e.g.
+  `type: [:mtp, :ngram_simple]`). Zero-draft n-gram types require no draft model
+  or second context (`mtp_ctx: nil`). See the "Speculative decoding" section of
+  the README for hardware notes.
   """
 
   alias LlamaCppEx.{Context, Model, Sampler, Tokenizer}
@@ -115,35 +114,35 @@ defmodule LlamaCppEx.MTP do
 
   ## Options
 
-    * `:type` - The drafter. Defaults to `:mtp`.
+    * `:type` - The drafter atom or a non-empty list of drafter atoms to stack
+      (e.g. `[:mtp, :ngram_simple]`). Defaults to `:mtp`.
       * `:mtp` - a Multi-Token Prediction head, inside the target GGUF or in a
         sidecar passed as `:draft_model`. The draft context is built with
         `ctx_type: :mtp`.
-      * `:dflash` - a DFlash block-diffusion drafter (GGUF architecture
-        `dflash`), passed as `:draft_model`. Upstream picks the head from the
-        drafter's metadata, so DFlash 2 and LiliCorr drafters run under this
-        type too. It drafts a whole block in one pass from the target's
-        hidden states, and is the fastest option measured on GB10: 3.3× plain
-        decode on Qwen3.8-27B NVFP4 against 2.1× for its MTP head (see
-        `docs/dgx-spark.md`).
+      * `:dflash` / `:dflash2` / `:lilicorr` - a DFlash block-diffusion drafter
+        (GGUF architecture `dflash`), passed as `:draft_model`.
       * `:dspark` - a DSpark drafter (DFlash plus a Markov head), passed as
-        `:draft_model`. `init/2` refuses any other DFlash-family drafter for
-        this type; `:dflash` runs them all.
+        `:draft_model`.
+      * `:draft_simple` / `:eagle3` - a small draft model or EAGLE-3 drafter,
+        passed as `:draft_model`.
+      * `:ngram_simple` / `:ngram_map_k` / `:ngram_map_k4v` / `:ngram_mod` /
+        `:ngram_cache` - zero-draft n-gram self-speculation requiring no
+        `:draft_model` (`mtp_ctx` is `nil`).
     * `:draft_model` - A separate `LlamaCppEx.Model` holding the drafter.
-      Required for `:dflash` and `:dspark`. A DFlash drafter computes with the
-      target's embeddings and LM head; its context gets a backend for every
-      device the target uses, so the drafter can sit on a subset of them
-      (e.g. `CUDA0` alone beside a target split onto an RPC worker). The
-      drafter reads the target's features from the target's output device,
-      so a target split onto an RPC worker should list the local device last
-      (`devices: ["RPC0", "CUDA0"]`); with the RPC device last, every verify
-      ships them over the network and DFlash decodes slower than plain
-      (`init/2` logs a warning). For `:mtp` it is the sidecar head for
-      checkpoints that ship one rather than embedding it (Qwen 3.8:
-      `Qwen3.8-27B-Q4_K_M.gguf` plus `mtp-Qwen3.8-27B-Q4_0.gguf`; Gemma4 E4B:
-      a `gemma4` target plus a `gemma4-assistant` head), loaded with
-      `load_mtp: true`. Defaults to `nil`, meaning the MTP head is expected
-      inside the target model and the draft context is built against it.
+      Required for `:dflash`, `:dflash2`, `:lilicorr`, `:dspark`,
+      `:draft_simple`, and `:eagle3`; optional for `:mtp`; unused for pure
+      n-gram types. A DFlash drafter computes with the target's embeddings and
+      LM head; its context gets a backend for every device the target uses, so
+      the drafter can sit on a subset of them (e.g. `CUDA0` alone beside a
+      target split onto an RPC worker). The drafter reads the target's features
+      from the target's output device, so a target split onto an RPC worker
+      should list the local device last (`devices: ["RPC0", "CUDA0"]`); with the
+      RPC device last, every verify ships them over the network and DFlash
+      decodes slower than plain (`init/2` logs a warning). For `:mtp` it is the
+      sidecar head for checkpoints that ship one rather than embedding it (Qwen
+      3.8: `Qwen3.8-27B-Q4_K_M.gguf` plus `mtp-Qwen3.8-27B-Q4_0.gguf`; Gemma4
+      E4B: a `gemma4` target plus a `gemma4-assistant` head), loaded with
+      `load_mtp: true`. Defaults to `nil`.
     * `:n_draft` - Max draft tokens generated per iteration. Defaults to `3`.
       Larger values mean fewer model forward passes but lower per-iteration
       acceptance; 2–4 is the sweet spot for MTP in practice. A DFlash drafter

@@ -60,10 +60,58 @@ public:
     // Frees the llama model, leaving this object empty. Called by the
     // destructor, or by the exit hook for a model the BEAM still references.
     void release() {
+        // Release cached compiled grammars before freeing the model (they hold
+        // raw `const llama_vocab*` pointers into `model`).
+        {
+            std::lock_guard<std::mutex> g_lock(grammar_cache_mutex);
+            for (auto& entry : grammar_cache) {
+                if (entry.grammar) llama_sampler_free(entry.grammar);
+            }
+            grammar_cache.clear();
+        }
         // Release chat_templates before freeing the model
         chat_templates.reset();
         if (model) llama_model_free(model);
         model = nullptr;
+    }
+
+    // Per-model bounded LRU cache of compiled grammar samplers. Tied strictly
+    // to this LlamaModel's lifetime (zero leaks, zero pinning of unloaded
+    // models). Returns a fresh independent clone on hit, or nullptr on miss.
+    llama_sampler* lookup_grammar_clone(const std::string& key) {
+        std::lock_guard<std::mutex> g_lock(grammar_cache_mutex);
+        for (size_t i = 0; i < grammar_cache.size(); ++i) {
+            if (grammar_cache[i].key == key) {
+                if (i + 1 < grammar_cache.size()) {
+                    auto hit = std::move(grammar_cache[i]);
+                    grammar_cache.erase(grammar_cache.begin() + static_cast<ptrdiff_t>(i));
+                    grammar_cache.push_back(std::move(hit));
+                }
+                return llama_sampler_clone(grammar_cache.back().grammar);
+            }
+        }
+        return nullptr;
+    }
+
+    void cache_grammar_template(std::string key, llama_sampler* compiled) {
+        if (!compiled) return;
+        llama_sampler* tmpl = llama_sampler_clone(compiled);
+        if (!tmpl) return;
+
+        std::lock_guard<std::mutex> g_lock(grammar_cache_mutex);
+        for (size_t i = 0; i < grammar_cache.size(); ++i) {
+            if (grammar_cache[i].key == key) {
+                llama_sampler_free(tmpl);
+                return;
+            }
+        }
+        if (grammar_cache.size() >= kMaxGrammarCache) {
+            if (grammar_cache.front().grammar) {
+                llama_sampler_free(grammar_cache.front().grammar);
+            }
+            grammar_cache.erase(grammar_cache.begin());
+        }
+        grammar_cache.push_back({std::move(key), tmpl});
     }
 
     LlamaModel(const LlamaModel&) = delete;
@@ -88,6 +136,14 @@ public:
     }
 
 private:
+    struct GrammarCacheEntry {
+        std::string key;
+        llama_sampler* grammar;
+    };
+    static constexpr size_t kMaxGrammarCache = 32;
+    std::mutex grammar_cache_mutex;
+    std::vector<GrammarCacheEntry> grammar_cache;
+
     std::once_flag specials_once;
     std::unique_ptr<special_tokens> specials_table;
     std::unique_ptr<caller_text_guard> chat_guard_table;
@@ -473,8 +529,11 @@ public:
     std::vector<llama_token> cached_tokens;
 
     // Per-sequence token history for multi-sequence Server speculation
-    // (e.g. n-gram self-speculation inside batch_eval_sample_spec).
+    // (n-gram self-speculation and draft-model speculation in batch_eval_sample_spec).
     std::vector<std::vector<llama_token>> seq_prompts;
+    // Per-sequence cached token history on ctx_dft (when has_ctx_dft is true)
+    // so speculative_seq_begin reuses matching prefixes in the draft KV cache.
+    std::vector<std::vector<llama_token>> dft_cached;
 
     std::atomic<uint64_t> n_iters{0};
     std::atomic<uint64_t> n_drafts_generated{0};
@@ -510,6 +569,7 @@ public:
         , needs_ckpt(ckpt)
         , can_partial_rm(partial_rm)
         , seq_prompts(seqs)
+        , dft_cached(seqs)
     {
         live::add(this);
     }

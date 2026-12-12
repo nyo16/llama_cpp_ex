@@ -38,7 +38,8 @@ defmodule LlamaCppEx.Application do
     end
 
     children = [
-      {Registry, keys: :unique, name: LlamaCppEx.Registry}
+      {Registry, keys: :unique, name: LlamaCppEx.Registry},
+      LlamaCppEx.GrammarCache
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: __MODULE__.Supervisor)

@@ -196,10 +196,12 @@ defmodule LlamaCppEx.Server do
     :n_rs_seq,
     :n_ctx_checkpoints,
     :speculative,
-    :n_draft
+    :n_draft,
+    :draft_model_path
   ]
 
-  @server_spec_types [:ngram_simple, :ngram_map_k, :ngram_map_k4v, :ngram_mod, :ngram_cache]
+  @ngram_spec_types [:ngram_simple, :ngram_map_k, :ngram_map_k4v, :ngram_mod, :ngram_cache]
+  @server_spec_types [:draft_simple | @ngram_spec_types]
   @state_flag_partial_only 1
 
   # The complete accepted key set for start_link/1, assembled from the owning
@@ -267,10 +269,12 @@ defmodule LlamaCppEx.Server do
     # Hybrid/SWA compact recurrent-state checkpoints per slot (PARTIAL_ONLY).
     # Zero overhead on dense models (seq_rm_kind == :part).
     n_ctx_checkpoints: 8,
-    # Optional zero-draft n-gram self-speculation (list of type atoms or :none).
+    # Optional speculative decoding (n-gram self-speculation and/or draft_simple).
     speculative: :none,
     n_draft: 8,
-    spec_ref: nil
+    spec_ref: nil,
+    draft_model: nil,
+    draft_ctx: nil
   ]
 
   # --- Client API ---
@@ -309,10 +313,24 @@ defmodule LlamaCppEx.Server do
       `true`. Set `false` for strictly isolated per-slot budgets.
     * `:prompt_cache_ram_mb` - Byte budget (in MB) for the level-2 RAM prompt
       cache: when a slot's cached prefix is about to be destroyed it is
-      serialized to RAM and can be restored later instead of re-prefilling.
-      State blobs are KV-sized (up to hundreds of MB for long contexts) —
-      entries larger than the budget are never stored, so a small budget
-      degrades to "disabled" rather than OOM. Defaults to `0` (off).
+      serialized to RAM (LRU-evicted with prefix superseding and block-hashed
+      lookup) and can be restored later instead of re-prefilling. State blobs
+      are KV-sized (up to hundreds of MB for long contexts) — entries larger
+      than the budget are never stored, so a small budget degrades to "disabled"
+      rather than OOM. Defaults to `0` (off).
+    * `:n_ctx_checkpoints` - Max compact `PARTIAL_ONLY` recurrent-state
+      checkpoints kept per slot on hybrid `:full` models (e.g. Qwen 3.5/3.6 GDN)
+      so diverging continuations can restore to a checkpoint instead of
+      re-prefilling from token 0. Zero overhead on dense models. Defaults to `8`.
+    * `:n_rs_seq` - Recurrent-state rollback snapshots per sequence on the
+      context. Defaults to `:n_draft` when `:speculative` is enabled, else `0`.
+    * `:speculative` - Optional speculative decoding mode for continuous
+      batching. Defaults to `:none`. Accepts zero-draft n-gram drafters
+      (`:ngram_simple`, `:ngram_map_k`, `:ngram_map_k4v`, `:ngram_mod`,
+      `:ngram_cache`), draft-model drafters (`:draft_simple` with
+      `:draft_model_path`), or a non-empty list of drafter atoms to stack.
+    * `:n_draft` - Max draft tokens per slot per tick when `:speculative` is
+      enabled. Defaults to `8`.
     * `:batch_strategy` - Batch building strategy module. Defaults to
       `LlamaCppEx.Server.Strategy.DecodeMaximal`. See `LlamaCppEx.Server.BatchStrategy`.
     * Sampling options: `:temp`, `:top_k`, `:top_p`, `:min_p`, `:seed`, `:penalty_repeat`,
@@ -923,8 +941,9 @@ defmodule LlamaCppEx.Server do
     # instead of a `{:stop, reason}`. ModelManager already uses this shape.
     with :ok <- validate_server_opts(opts),
          {:ok, model_path} <- validate_model_path(opts),
+         {:ok, draft_model_path} <- validate_draft_model_path(opts),
          {:ok, batch_strategy} <- validate_batch_strategy(opts),
-         {:ok, speculative} <- validate_speculative_opt(opts),
+         {:ok, speculative} <- validate_speculative_opt(opts, draft_model_path),
          {:ok, n_draft} <- validate_n_draft_opt(opts) do
       n_parallel = Keyword.get(opts, :n_parallel, 4)
       n_ctx = Keyword.get(opts, :n_ctx, 8192)
@@ -947,13 +966,14 @@ defmodule LlamaCppEx.Server do
         n_draft: n_draft
       }
 
-      {:ok, state, {:continue, {:load, model_path, opts}}}
+      {:ok, state, {:continue, {:load, model_path, draft_model_path, opts}}}
     end
   end
 
   @impl true
-  def handle_continue({:load, model_path, opts}, state) do
+  def handle_continue({:load, model_path, draft_model_path, opts}, state) do
     n_gpu_layers = Keyword.get(opts, :n_gpu_layers, 99)
+    n_ctx = Keyword.get(opts, :n_ctx, 8192)
     kv_unified = Keyword.get(opts, :kv_unified, true)
     model_opts = Keyword.take(opts, Model.tuning_option_keys())
     context_opts = Keyword.take(opts, Context.tuning_option_keys())
@@ -976,7 +996,7 @@ defmodule LlamaCppEx.Server do
            Context.create(
              model,
              [
-               n_ctx: Keyword.get(opts, :n_ctx, 8192),
+               n_ctx: n_ctx,
                n_batch: state.n_batch,
                n_seq_max: state.n_parallel,
                kv_unified: kv_unified,
@@ -984,6 +1004,17 @@ defmodule LlamaCppEx.Server do
                n_outputs_max: n_outputs_max,
                n_outputs_max_per_seq: per_seq_outputs
              ] ++ context_opts
+           ),
+         {:ok, draft_model, draft_ctx} <-
+           load_draft_resources(
+             draft_model_path,
+             ctx,
+             state,
+             n_ctx,
+             n_gpu_layers,
+             kv_unified,
+             model_opts,
+             context_opts
            ),
          {:ok, slots} <- create_slots(model, state.sampler_opts, state.n_parallel) do
       # Publish the model handle and default sampler options for callers:
@@ -1003,7 +1034,7 @@ defmodule LlamaCppEx.Server do
       # call has the side effect of clearing KV memory.
       seq_rm_kind = LlamaCppEx.NIF.context_can_seq_rm(ctx.ref)
 
-      spec_ref = init_server_speculative(ctx, state, seq_rm_kind)
+      spec_ref = init_server_speculative(ctx, draft_ctx, state, seq_rm_kind)
 
       if state.cache_prompt and seq_rm_kind == :full do
         Logger.info(
@@ -1018,8 +1049,12 @@ defmodule LlamaCppEx.Server do
          state
          | model: model,
            ctx: ctx,
+           draft_model: draft_model,
+           draft_ctx: draft_ctx,
            slots: slots,
-           cross_slot_sharing: kv_unified and seq_rm_kind == :part,
+           cross_slot_sharing:
+             kv_unified and
+               (seq_rm_kind == :part or (seq_rm_kind == :full and state.n_ctx_checkpoints > 0)),
            seq_rm_kind: seq_rm_kind,
            spec_ref: spec_ref
        }}
@@ -1029,10 +1064,44 @@ defmodule LlamaCppEx.Server do
     end
   end
 
-  defp init_server_speculative(_ctx, %{speculative: :none}, _seq_rm_kind), do: nil
+  defp load_draft_resources(nil, _ctx, _state, _n_ctx, _ngl, _kvu, _mopts, _copts),
+    do: {:ok, nil, nil}
+
+  defp load_draft_resources(
+         draft_path,
+         target_ctx,
+         state,
+         n_ctx,
+         n_gpu_layers,
+         kv_unified,
+         model_opts,
+         context_opts
+       ) do
+    with {:ok, draft_model} <-
+           Model.load(draft_path, [n_gpu_layers: n_gpu_layers] ++ model_opts),
+         {:ok, draft_ctx} <-
+           Context.create(
+             draft_model,
+             [
+               n_ctx: n_ctx,
+               n_batch: state.n_batch,
+               n_seq_max: state.n_parallel,
+               kv_unified: kv_unified,
+               n_rs_seq: 0,
+               ctx_other: target_ctx,
+               n_outputs_max: state.n_parallel,
+               n_outputs_max_per_seq: 1
+             ] ++ context_opts
+           ) do
+      {:ok, draft_model, draft_ctx}
+    end
+  end
+
+  defp init_server_speculative(_ctx, _draft_ctx, %{speculative: :none}, _seq_rm_kind), do: nil
 
   defp init_server_speculative(
          ctx,
+         draft_ctx,
          %{speculative: types, n_draft: n_draft, n_parallel: n_seq},
          seq_rm_kind
        ) do
@@ -1044,7 +1113,9 @@ defmodule LlamaCppEx.Server do
 
       nil
     else
-      case LlamaCppEx.NIF.speculative_init_ex(ctx.ref, nil, n_draft, n_seq, types) do
+      draft_ref = if draft_ctx, do: draft_ctx.ref, else: nil
+
+      case LlamaCppEx.NIF.speculative_init_ex(ctx.ref, draft_ref, n_draft, n_seq, types) do
         {:ok, ref} ->
           ref
 
@@ -1059,22 +1130,49 @@ defmodule LlamaCppEx.Server do
     end
   end
 
-  defp validate_speculative_opt(opts) do
-    case Keyword.get(opts, :speculative, :none) do
+  defp validate_draft_model_path(opts) do
+    case Keyword.get(opts, :draft_model_path) do
+      nil ->
+        {:ok, nil}
+
+      path when is_binary(path) ->
+        if File.regular?(path) do
+          {:ok, path}
+        else
+          {:stop, {:draft_model_not_found, path}}
+        end
+
+      other ->
+        {:stop, {:invalid_draft_model_path, other}}
+    end
+  end
+
+  defp validate_speculative_opt(opts, draft_model_path) do
+    default = if draft_model_path != nil, do: :draft_simple, else: :none
+
+    case Keyword.get(opts, :speculative, default) do
       val when val in [nil, false, :none] ->
         {:ok, :none}
 
       type when type in @server_spec_types ->
-        {:ok, [type]}
+        validate_draft_requirement([type], draft_model_path)
 
       types when is_list(types) and types != [] ->
         case Enum.find(types, &(&1 not in @server_spec_types)) do
-          nil -> {:ok, types}
+          nil -> validate_draft_requirement(types, draft_model_path)
           bad -> {:stop, {:invalid_speculative, bad}}
         end
 
       other ->
         {:stop, {:invalid_speculative, other}}
+    end
+  end
+
+  defp validate_draft_requirement(types, draft_model_path) do
+    if :draft_simple in types and draft_model_path == nil do
+      {:stop, {:missing_option, :draft_model_path}}
+    else
+      {:ok, types}
     end
   end
 
@@ -1777,18 +1875,42 @@ defmodule LlamaCppEx.Server do
     end
   end
 
-  defp adopt_donor_cache(state, seq_id, slot, {donor_id, donor_lcp}) do
+  defp adopt_donor_cache(state, seq_id, slot, {donor_id, donor_lcp, donor_ckpt}) do
     state = maybe_save_to_ram_cache(state, seq_id, slot)
     _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
 
     # A partial cross-sequence copy is only expressible on a unified KV cache;
     # the NIF refuses it on a split cache rather than letting llama.cpp abort the
-    # VM. `cross_slot_sharing` should already have kept us out of that case, so a
-    # refusal here means the two disagree — fall back to a full re-prefill rather
-    # than reporting a prefix we do not actually have.
+    # VM. On hybrid `:full` models, `memory_seq_cp` copies `mem_attn` [0, lcp)
+    # and we immediately restore `donor_ckpt.bin` (PARTIAL_ONLY) into `seq_id`,
+    # which detaches `seq_id` from the donor's recurrent cell and loads the exact
+    # recurrent state at `donor_lcp - 1`.
     case LlamaCppEx.NIF.memory_seq_cp(state.ctx.ref, donor_id, seq_id, 0, donor_lcp) do
       :ok ->
-        {state, donor_lcp}
+        case donor_ckpt do
+          nil ->
+            {put_in(state.slots[seq_id].checkpoints, []), donor_lcp}
+
+          %{bin: bin} = ckpt ->
+            case LlamaCppEx.NIF.state_seq_set_data_ext(
+                   state.ctx.ref,
+                   bin,
+                   seq_id,
+                   @state_flag_partial_only
+                 ) do
+              {:ok, _} ->
+                {put_in(state.slots[seq_id].checkpoints, [ckpt]), donor_lcp}
+
+              {:error, reason} ->
+                Logger.warning(
+                  "LlamaCppEx.Server: hybrid donor checkpoint restore failed (#{inspect(reason)}); " <>
+                    "re-prefilling seq #{seq_id} from scratch"
+                )
+
+                _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
+                {put_in(state.slots[seq_id].checkpoints, []), 0}
+            end
+        end
 
       {:error, reason} ->
         Logger.warning(
@@ -1797,7 +1919,7 @@ defmodule LlamaCppEx.Server do
         )
 
         _ = LlamaCppEx.NIF.memory_seq_rm(state.ctx.ref, seq_id, 0, -1)
-        {state, 0}
+        {put_in(state.slots[seq_id].checkpoints, []), 0}
     end
   end
 
@@ -1964,18 +2086,28 @@ defmodule LlamaCppEx.Server do
       state.slots
       |> Enum.reject(fn {id, slot} -> id == dst_seq_id or slot.cache_scope != scope end)
       |> Enum.map(fn {id, slot} ->
-        {id, min(Slots.donor_prefix_match(slot, tokens), max_reuse)}
+        raw = min(Slots.donor_prefix_match(slot, tokens), max_reuse)
+
+        if state.seq_rm_kind == :full do
+          case best_checkpoint_at_or_before(slot.checkpoints, raw) do
+            %{pos: ckpt_pos} = ckpt -> {id, ckpt_pos, ckpt}
+            nil -> {id, 0, nil}
+          end
+        else
+          {id, raw, nil}
+        end
       end)
-      |> Enum.max_by(fn {_id, lcp} -> lcp end, fn -> {nil, 0} end)
+      |> Enum.max_by(fn {_id, lcp, _ckpt} -> lcp end, fn -> {nil, 0, nil} end)
       |> validate_donor(state, own_match)
     else
       nil
     end
   end
 
-  defp validate_donor({donor_id, lcp}, state, own_match) when lcp > own_match and lcp > 0 do
+  defp validate_donor({donor_id, lcp, ckpt}, state, own_match)
+       when lcp > own_match and lcp > 0 do
     if LlamaCppEx.NIF.memory_seq_pos_max(state.ctx.ref, donor_id) + 1 >= lcp do
-      {donor_id, lcp}
+      {donor_id, lcp, ckpt}
     end
   end
 
