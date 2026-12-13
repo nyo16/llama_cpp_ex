@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.8.81
+
+Performance, speculative decoding, prefix caching, grammar caching, and embedding optimizations (#138):
+
+- **Decoding & Sampling**:
+  - Adds O(1) grammar rejection sampling (tests the sampled token against the grammar before falling back to full-vocab masking), pure linear argmax fast path for greedy decoding without penalties, and omits redundant `top_k`/`top_p`/`min_p` stages when `temp <= 0`.
+  - Adds `LlamaCppEx.Sampler.clone/1` and two-tier grammar caching: lock-free ETS caching for `LlamaCppEx.Grammar.from_json_schema/1` (`LlamaCppEx.GrammarCache`) plus a per-`Model` C++ compiled-grammar LRU cache (`llama_sampler_clone`, freed automatically on model release).
+  - Upgrades NIF `CXXFLAGS` to `-O3`, adds fused native-term `chat_session_push_and_parse/2` (eliminating per-token JSON round-trips in streaming tool-call sessions), drops the trailing unused forward pass on `max_tokens`, and tightly caps `n_outputs_max` / `n_outputs_max_per_seq` (plus exposes `:moe_cache_size` and `:moe_cache_cpu_share` on `LlamaCppEx.Context.create/2`).
+- **Tokenization**: single-pass pre-sized `llama_tokenize` / `llama_detokenize` with direct Erlang list construction, a 256-entry first-byte index for `O(window_len)` special-token clash scans, and transparent `std::string_view` lookup in `caller_text_guard`.
+- **Speculative decoding**:
+  - `LlamaCppEx.MTP.init/2` now supports zero-draft n-gram self-speculation (`:ngram_simple`, `:ngram_map_k`, `:ngram_map_k4v`, `:ngram_mod`, `:ngram_cache`), `:draft_simple`, `:eagle3`, `:dflash2`, `:lilicorr`, and stacked `type: [...]` lists, with automatic cross-call KV prefix reuse and remaining-budget draft capping.
+  - `LlamaCppEx.Server` adds continuous-batched speculative decoding (`:speculative`, `:n_draft`, `:draft_model_path`) via `speculative_seq_begin/3` (with per-sequence draft KV prefix reuse) and `batch_eval_sample_spec/6`.
+- **Caching & Server**:
+  - Upgrades `LlamaCppEx.Server.PromptCache` to LRU eviction, prefix superseding on `:part` models, `usable?`-before-`max_by` candidate filtering, and `{scope, first_token}` bucketed + 64-token block-hashed lookup.
+  - Adds scope- and `seq_rm_kind`-aware slot picking, zero-copy `prefill_remaining`, caller-side `Sampler.create` via `LlamaCppEx.Registry`, LRU-sorted KV pressure purging, ASCII fast path in `UTF8Stream.push/2`, compact `PARTIAL_ONLY` checkpoints (`:n_ctx_checkpoints`) with hybrid cross-slot donor sharing, `Server.warm_prefix/3`, `Server.save_slot_cache/4`, `Server.load_slot_cache/3`, and `Context.save_seq_file/4` / `load_seq_file/4`.
+  - `LlamaCppEx.Decision` reuses shared prefix KV across calls on sequence 0.
+- **Embeddings & ModelManager**: adds `LlamaCppEx.Embedding.create_context/2`, reusable `%Context{}` support on `embed/3` / `embed_batch/3`, parallel batch tokenization, persistent serialized `EmbedWorker` contexts in `LlamaCppEx.ModelManager`, plus `ModelManager.embed_batch/3`, `warm_prefix/3`, `save_slot_cache/4`, and `load_slot_cache/3`.
+- **VM Exit**: drains in-flight NIFs and aborts active context decodes at VM halt across all platforms (fixing a Linux CPU exit race when halting mid-Server tick).
+
 ## v0.8.80
 
 llama.cpp bumped from `de96f03cd` to `65c49a2e2` (126 commits, `b13209+12`).
