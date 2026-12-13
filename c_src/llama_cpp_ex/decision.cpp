@@ -2341,16 +2341,30 @@ struct Engine::Impl {
         return (int32_t) n_shared;
     }
 
+    llama_tokens cached_seq0;
+    bool cached_seq0_embeddings = false;
+
+    static size_t common_prefix_len(const llama_tokens & a, const llama_tokens & b, size_t limit) {
+        const size_t n = std::min({a.size(), b.size(), limit});
+        size_t k = 0;
+        while (k < n && a[k] == b[k]) {
+            k++;
+        }
+        return k;
+    }
+
     std::vector<std::vector<float>> evaluate(const std::vector<decision_task> & tasks) {
         for (const auto & task : tasks) {
             check_fits(task);
         }
 
-        llama_set_embeddings(ctx, reads_embeddings());
+        const bool want_embd = reads_embeddings();
+        llama_set_embeddings(ctx, want_embd);
         llama_memory_t mem = llama_get_memory(ctx);
         auto clear = [&]() {
+            cached_seq0.clear();
             if (mem != nullptr) {
-                llama_memory_clear(mem, true);
+                llama_memory_clear(mem, false);
             }
         };
 
@@ -2358,21 +2372,78 @@ struct Engine::Impl {
         results.reserve(tasks.size());
 
         const int32_t n_shared = mem != nullptr ? shared_prefix(tasks) : 0;
-        clear();
+
         if (n_shared > 0) {
-            decode(tasks[0], 0, n_shared, 0, n_shared, n_shared);
+            // Reuse seq 0's cached prefix from the previous decide() call when
+            // possible instead of wiping and re-prefilling the shared state.
+            int32_t reuse = 0;
+            if (!cached_seq0.empty() && cached_seq0_embeddings == want_embd) {
+                const size_t lcp = common_prefix_len(tasks[0].tokens, cached_seq0, (size_t) n_shared);
+                if (lcp > 0 && llama_memory_seq_pos_max(mem, 0) + 1 >= (llama_pos) lcp) {
+                    if (lcp == cached_seq0.size() || llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1)) {
+                        reuse = (int32_t) lcp;
+                    }
+                }
+            }
+            if (reuse == 0) {
+                clear();
+            } else {
+                // Drop any leftover seq 1 cells before copying from seq 0.
+                llama_memory_seq_rm(mem, 1, -1, -1);
+            }
+
+            if (reuse < n_shared) {
+                cached_seq0.clear();
+                decode(tasks[0], reuse, n_shared, 0, n_shared, n_shared);
+            }
+            cached_seq0.assign(tasks[0].tokens.begin(), tasks[0].tokens.begin() + n_shared);
+            cached_seq0_embeddings = want_embd;
+
+            for (const auto & task : tasks) {
+                llama_memory_seq_rm(mem, 1, -1, -1);
+                llama_memory_seq_cp(mem, 0, 1, -1, -1);
+                const int32_t start = decode(task, n_shared, (int32_t) task.tokens.size(), 1, first_batched(task), first_output(task));
+                results.push_back(read_scores(task, start));
+            }
+            // Release seq 1, keep seq 0's shared prefix warm for the next call.
+            llama_memory_seq_rm(mem, 1, -1, -1);
+            return results;
         }
 
-        for (const auto & task : tasks) {
-            llama_seq_id seq = 0;
-            if (n_shared > 0) {
-                seq = 1;
-                llama_memory_seq_rm(mem, seq, -1, -1);
-                llama_memory_seq_cp(mem, 0, seq, -1, -1);
-            } else {
+        // Single-task or non-shared path: for a single task on a cacheable
+        // model, reuse any matching prefix already on seq 0 across decide() calls.
+        if (mem != nullptr && tasks.size() == 1 && can_share_prompt()) {
+            const auto & task = tasks[0];
+            size_t max_reuse = task.tokens.size() > 0 ? task.tokens.size() - 1 : 0;
+            if (task.pos_first() >= 0) {
+                max_reuse = std::min(max_reuse, (size_t) task.pos_first());
+            }
+            max_reuse = std::min(max_reuse, (size_t) first_batched(task));
+
+            int32_t reuse = 0;
+            if (max_reuse > 0 && !cached_seq0.empty() && cached_seq0_embeddings == want_embd) {
+                const size_t lcp = common_prefix_len(task.tokens, cached_seq0, max_reuse);
+                if (lcp > 0 && llama_memory_seq_pos_max(mem, 0) + 1 >= (llama_pos) lcp) {
+                    if (lcp == cached_seq0.size() || llama_memory_seq_rm(mem, 0, (llama_pos) lcp, -1)) {
+                        reuse = (int32_t) lcp;
+                    }
+                }
+            }
+            if (reuse == 0) {
                 clear();
             }
-            const int32_t start = decode(task, n_shared, (int32_t) task.tokens.size(), seq, first_batched(task), first_output(task));
+            cached_seq0.clear();
+            const int32_t start = decode(task, reuse, (int32_t) task.tokens.size(), 0, first_batched(task), first_output(task));
+            results.push_back(read_scores(task, start));
+            cached_seq0 = task.tokens;
+            cached_seq0_embeddings = want_embd;
+            return results;
+        }
+
+        clear();
+        for (const auto & task : tasks) {
+            clear();
+            const int32_t start = decode(task, 0, (int32_t) task.tokens.size(), 0, first_batched(task), first_output(task));
             results.push_back(read_scores(task, start));
         }
         clear();

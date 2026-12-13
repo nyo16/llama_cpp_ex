@@ -27,7 +27,7 @@ defmodule LlamaCppEx.TestSlots do
     stream_token_ids: false,
     cache_prompt: false,
     prompt_tokens: [],
-    prompt_tokens_tuple: {},
+    prefill_remaining: [],
     prefill_pos: 0,
     pos: 0,
     pending_token: nil,
@@ -44,6 +44,7 @@ defmodule LlamaCppEx.TestSlots do
     cached_tokens: [],
     cached_pos: 0,
     cache_scope: nil,
+    checkpoints: [],
     generated_token_ids: [],
     n_prefix_cache_tokens: 0,
     sampler: nil,
@@ -80,7 +81,7 @@ defmodule LlamaCppEx.TestSlots do
       %{
         state: :prefilling,
         prompt_tokens: prompt_tokens,
-        prompt_tokens_tuple: List.to_tuple(prompt_tokens),
+        prefill_remaining: Enum.drop(prompt_tokens, prefill_pos),
         n_prompt_tokens: length(prompt_tokens),
         prefill_pos: prefill_pos,
         pos: prefill_pos
@@ -114,7 +115,7 @@ defmodule LlamaCppEx.TestSlots do
       %{
         state: :generating,
         prompt_tokens: prompt_tokens,
-        prompt_tokens_tuple: List.to_tuple(prompt_tokens),
+        prefill_remaining: [],
         n_prompt_tokens: n_prompt,
         prefill_pos: n_prompt,
         pos: n_prompt + length(generated),

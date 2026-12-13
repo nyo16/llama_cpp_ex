@@ -132,6 +132,19 @@ defmodule LlamaCppEx.Chat do
   end
 
   @doc false
+  # Fused append + partial parse for streaming tool-calling replies. Runs in a
+  # single NIF call and returns native Erlang terms (no JSON round-trip).
+  @spec push_and_parse(reference(), [integer()]) ::
+          {:ok, [tuple()]} | :stop | {:error, {:chat_parse_failed, String.t()}}
+  def push_and_parse(session, token_ids) do
+    case LlamaCppEx.NIF.chat_session_push_and_parse(session, token_ids) do
+      {:ok, true, _diffs} -> :stop
+      {:ok, false, diffs} -> {:ok, diffs}
+      {:error, reason} -> {:error, {:chat_parse_failed, reason}}
+    end
+  end
+
+  @doc false
   # Parses the reply so far into deltas (`final: false`) or into the final
   # message. Deltas are `{:content, text}`, `{:reasoning_content, text}` and
   # `{:tool_call, %{index, id, name, arguments}}`, with "" for an unchanged

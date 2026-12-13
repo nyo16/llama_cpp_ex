@@ -54,7 +54,7 @@ CXX      ?= c++
 # It does NOT disarm GGML_ASSERT. That expands to an unconditional ggml_abort
 # (vendor/llama.cpp/ggml/include/ggml.h) and was observed aborting the VM with
 # NDEBUG active; only explicit validation at the NIF boundary prevents those.
-CXXFLAGS  = -std=c++17 -O2 -DNDEBUG -fPIC -fvisibility=hidden -Wall -Wno-unused-parameter -Wno-unused-function
+CXXFLAGS  = -std=c++17 -O3 -DNDEBUG -fPIC -fvisibility=hidden -Wall -Wno-unused-parameter -Wno-unused-function
 CXXFLAGS += -I$(ERTS_INCLUDE_DIR)
 CXXFLAGS += -I$(FINE_INCLUDE_DIR)
 CXXFLAGS += -I$(LLAMA_DIR)/include

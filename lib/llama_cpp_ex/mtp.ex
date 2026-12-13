@@ -66,22 +66,21 @@ defmodule LlamaCppEx.MTP do
   > net slowdown. `stats/1`'s `timing_us.ckpt` is that save/restore, and stays
   > zero unless `n_draft` exceeds the snapshots.
 
-  Upstream currently requires `n_parallel = 1` for MTP. This module reflects
-  that — a single MTP session decodes one sequence at a time. Reuse the same
-  `%MTP{}` value across calls to `stream/3` / `generate/3` to avoid rebuilding
-  the contexts; KV caches are cleared on each call. Calls on one session run
-  one after another: a call made while another is still decoding, including a
-  stream abandoned early (`Enum.take/2`, an exception) whose loop has not yet
-  noticed its cancel flag, waits for it to finish. The wait after an abandoned
-  stream is at most one draft-and-verify iteration.
+  Reuse the same `%MTP{}` value across calls to `stream/3` / `generate/3` to
+  avoid rebuilding the contexts and to reuse shared prompt prefixes in KV
+  automatically across turns. Calls on one session run one after another: a call
+  made while another is still decoding, including a stream abandoned early
+  (`Enum.take/2`, an exception) whose loop has not yet noticed its cancel flag,
+  waits for it to finish. The wait after an abandoned stream is at most one
+  draft-and-verify iteration.
 
-  MTP is the only speculative type this binding exposes. Upstream llama.cpp
-  also implements EAGLE-3, DFlash (block-diffusion drafting), n-gram
-  self-speculation and combinations of them behind the same
-  `common_speculative` API; the NIF pins the MTP type, so `--spec-default`-style
-  stacking of n-gram speculation on top of MTP is not reachable from here. See
-  the "Speculative decoding" section of the README for the current status of
-  DFlash on Apple Silicon.
+  In addition to `:mtp`, `:dflash`, `:dflash2`, `:lilicorr`, `:dspark`,
+  `:eagle3`, and `:draft_simple`, `init/2` supports zero-draft n-gram
+  self-speculation (`:ngram_simple`, `:ngram_map_k`, `:ngram_map_k4v`,
+  `:ngram_mod`, `:ngram_cache`) as well as stacked lists (e.g.
+  `type: [:mtp, :ngram_simple]`). Zero-draft n-gram types require no draft model
+  or second context (`mtp_ctx: nil`). See the "Speculative decoding" section of
+  the README for hardware notes.
   """
 
   alias LlamaCppEx.{Context, Model, Sampler, Tokenizer}
@@ -92,10 +91,14 @@ defmodule LlamaCppEx.MTP do
 
   @type t :: %__MODULE__{
           main_ctx: Context.t(),
-          mtp_ctx: Context.t(),
+          mtp_ctx: Context.t() | nil,
           spec_ref: reference(),
           n_draft: pos_integer()
         }
+
+  @ngram_types [:ngram_simple, :ngram_map_k, :ngram_map_k4v, :ngram_mod, :ngram_cache]
+  @draft_model_types [:dflash, :dflash2, :lilicorr, :dspark, :draft_simple, :eagle3]
+  @supported_types [:mtp | @draft_model_types ++ @ngram_types]
 
   # Context options forwarded to both the target and draft contexts. The list is
   # owned by Context (tuning_option_keys/0); MTP additionally lets the caller set
@@ -111,35 +114,35 @@ defmodule LlamaCppEx.MTP do
 
   ## Options
 
-    * `:type` - The drafter. Defaults to `:mtp`.
+    * `:type` - The drafter atom or a non-empty list of drafter atoms to stack
+      (e.g. `[:mtp, :ngram_simple]`). Defaults to `:mtp`.
       * `:mtp` - a Multi-Token Prediction head, inside the target GGUF or in a
         sidecar passed as `:draft_model`. The draft context is built with
         `ctx_type: :mtp`.
-      * `:dflash` - a DFlash block-diffusion drafter (GGUF architecture
-        `dflash`), passed as `:draft_model`. Upstream picks the head from the
-        drafter's metadata, so DFlash 2 and LiliCorr drafters run under this
-        type too. It drafts a whole block in one pass from the target's
-        hidden states, and is the fastest option measured on GB10: 3.3× plain
-        decode on Qwen3.8-27B NVFP4 against 2.1× for its MTP head (see
-        `docs/dgx-spark.md`).
+      * `:dflash` / `:dflash2` / `:lilicorr` - a DFlash block-diffusion drafter
+        (GGUF architecture `dflash`), passed as `:draft_model`.
       * `:dspark` - a DSpark drafter (DFlash plus a Markov head), passed as
-        `:draft_model`. `init/2` refuses any other DFlash-family drafter for
-        this type; `:dflash` runs them all.
+        `:draft_model`.
+      * `:draft_simple` / `:eagle3` - a small draft model or EAGLE-3 drafter,
+        passed as `:draft_model`.
+      * `:ngram_simple` / `:ngram_map_k` / `:ngram_map_k4v` / `:ngram_mod` /
+        `:ngram_cache` - zero-draft n-gram self-speculation requiring no
+        `:draft_model` (`mtp_ctx` is `nil`).
     * `:draft_model` - A separate `LlamaCppEx.Model` holding the drafter.
-      Required for `:dflash` and `:dspark`. A DFlash drafter computes with the
-      target's embeddings and LM head; its context gets a backend for every
-      device the target uses, so the drafter can sit on a subset of them
-      (e.g. `CUDA0` alone beside a target split onto an RPC worker). The
-      drafter reads the target's features from the target's output device,
-      so a target split onto an RPC worker should list the local device last
-      (`devices: ["RPC0", "CUDA0"]`); with the RPC device last, every verify
-      ships them over the network and DFlash decodes slower than plain
-      (`init/2` logs a warning). For `:mtp` it is the sidecar head for
-      checkpoints that ship one rather than embedding it (Qwen 3.8:
-      `Qwen3.8-27B-Q4_K_M.gguf` plus `mtp-Qwen3.8-27B-Q4_0.gguf`; Gemma4 E4B:
-      a `gemma4` target plus a `gemma4-assistant` head), loaded with
-      `load_mtp: true`. Defaults to `nil`, meaning the MTP head is expected
-      inside the target model and the draft context is built against it.
+      Required for `:dflash`, `:dflash2`, `:lilicorr`, `:dspark`,
+      `:draft_simple`, and `:eagle3`; optional for `:mtp`; unused for pure
+      n-gram types. A DFlash drafter computes with the target's embeddings and
+      LM head; its context gets a backend for every device the target uses, so
+      the drafter can sit on a subset of them (e.g. `CUDA0` alone beside a
+      target split onto an RPC worker). The drafter reads the target's features
+      from the target's output device, so a target split onto an RPC worker
+      should list the local device last (`devices: ["RPC0", "CUDA0"]`); with the
+      RPC device last, every verify ships them over the network and DFlash
+      decodes slower than plain (`init/2` logs a warning). For `:mtp` it is the
+      sidecar head for checkpoints that ship one rather than embedding it (Qwen
+      3.8: `Qwen3.8-27B-Q4_K_M.gguf` plus `mtp-Qwen3.8-27B-Q4_0.gguf`; Gemma4
+      E4B: a `gemma4` target plus a `gemma4-assistant` head), loaded with
+      `load_mtp: true`. Defaults to `nil`.
     * `:n_draft` - Max draft tokens generated per iteration. Defaults to `3`.
       Larger values mean fewer model forward passes but lower per-iteration
       acceptance; 2–4 is the sweet spot for MTP in practice. A DFlash drafter
@@ -156,61 +159,78 @@ defmodule LlamaCppEx.MTP do
   def init(%Model{} = model, opts \\ []) do
     n_draft = Keyword.get(opts, :n_draft, 3)
     draft_model = Keyword.get(opts, :draft_model)
-    type = Keyword.get(opts, :type, :mtp)
+    type_opt = Keyword.get(opts, :type, :mtp)
 
     with :ok <- validate_n_draft(n_draft),
-         {:ok, head_model} <- validate_drafter(type, model, draft_model) do
-      warn_remote_output(type, model)
-      do_init(model, head_model, opts, n_draft, type)
+         {:ok, types} <- normalize_types(type_opt),
+         {:ok, head_model} <- validate_drafters(types, model, draft_model) do
+      warn_remote_output(types, model)
+      do_init(model, head_model, opts, n_draft, types)
     end
   end
 
-  # Upstream (#31506) keeps the target-layer features a DFlash/DSpark drafter
-  # reads in a buffer on the target's output device. When that device is an RPC
-  # worker, every verify moves the features over the network: Qwen3.8-27B NVFP4
-  # split over two GB10s decoded at 7.9 tok/s with ["CUDA0", "RPC0"] against
-  # 32.5 with ["RPC0", "CUDA0"], plain decode 13.7.
-  defp warn_remote_output(type, model) when type in [:dflash, :dspark] do
-    last = List.last(Model.devices(model))
+  defp normalize_types(type) when type in @supported_types, do: {:ok, [type]}
 
-    if last && last in Enum.map(LlamaCppEx.RPC.devices(), & &1.name) do
-      Logger.warning(
-        "LlamaCppEx.MTP: the target's output layer is on RPC device #{last}, so " <>
-          "#{type} reads the target's features over the network and decodes several " <>
-          "times slower than plain. List the local device last in the target's " <>
-          ":devices (e.g. [\"RPC0\", \"CUDA0\"])."
-      )
+  defp normalize_types(types) when is_list(types) and types != [] do
+    case Enum.find(types, &(&1 not in @supported_types)) do
+      nil ->
+        {:ok, types}
+
+      bad ->
+        {:error,
+         ":type must be one of #{inspect(@supported_types)} or a non-empty list of them, got: #{inspect(bad)}"}
+    end
+  end
+
+  defp normalize_types(other) do
+    {:error,
+     ":type must be one of #{inspect(@supported_types)} or a non-empty list of them, got: #{inspect(other)}"}
+  end
+
+  # Upstream (#31506) keeps the target-layer features a DFlash/DSpark drafter
+  # reads in a buffer on the target's output device.
+  defp warn_remote_output(types, model) do
+    if Enum.any?(types, &(&1 in [:dflash, :dflash2, :lilicorr, :dspark])) do
+      last = List.last(Model.devices(model))
+
+      if last && last in Enum.map(LlamaCppEx.RPC.devices(), & &1.name) do
+        Logger.warning(
+          "LlamaCppEx.MTP: the target's output layer is on RPC device #{last}, so " <>
+            "#{inspect(types)} reads the target's features over the network and decodes several " <>
+            "times slower than plain. List the local device last in the target's " <>
+            ":devices (e.g. [\"RPC0\", \"CUDA0\"])."
+        )
+      end
     end
 
     :ok
   end
 
-  defp warn_remote_output(_type, _model), do: :ok
-
   defp validate_n_draft(n) when is_integer(n) and n > 0, do: :ok
   defp validate_n_draft(_), do: {:error, ":n_draft must be a positive integer"}
 
-  defp validate_drafter(:mtp, target, draft), do: validate_head(target, draft)
+  defp validate_drafters(types, target, draft) do
+    cond do
+      :mtp in types ->
+        validate_head(target, draft)
 
-  # Whether the drafter really is a DFlash checkpoint for this target is checked
-  # in the NIF, where the model's target-layer metadata is readable: upstream's
-  # constructor asserts on it, so it has to be refused before init.
-  #
-  # Device placement is not checked. Before upstream #31635 (vendored since
-  # a691b2345) a drafter missing one of the target's devices aborted the VM
-  # ("pre-allocated tensor (output.weight) in a buffer (RPC0) that cannot run
-  # the operation"); the draft context now gets the target's backends too.
-  defp validate_drafter(type, _target, %Model{} = draft) when type in [:dflash, :dspark],
-    do: {:ok, draft}
+      Enum.any?(types, &(&1 in @draft_model_types)) ->
+        primary = Enum.find(types, &(&1 in @draft_model_types))
+        validate_draft_model_type(primary, draft)
 
-  defp validate_drafter(type, _target, nil) when type in [:dflash, :dspark],
+      true ->
+        # Pure n-gram self-speculation needs no draft model or draft context.
+        {:ok, nil}
+    end
+  end
+
+  defp validate_draft_model_type(_type, %Model{} = draft), do: {:ok, draft}
+
+  defp validate_draft_model_type(type, nil),
     do: {:error, "type: #{inspect(type)} needs the drafter GGUF passed as draft_model:"}
 
-  defp validate_drafter(type, _target, other) when type in [:dflash, :dspark],
+  defp validate_draft_model_type(_type, other),
     do: {:error, ":draft_model must be a LlamaCppEx.Model, got: #{inspect(other)}"}
-
-  defp validate_drafter(type, _target, _draft),
-    do: {:error, ":type must be :mtp, :dflash or :dspark, got: #{inspect(type)}"}
 
   # Which model the draft context is built from, and whether it can actually
   # serve as one. Two shapes reach this: the head inside the target GGUF (no
@@ -281,31 +301,28 @@ defmodule LlamaCppEx.MTP do
     {:error, ":draft_model must be a LlamaCppEx.Model, got: #{inspect(other)}"}
   end
 
-  defp do_init(model, head_model, opts, n_draft, type) do
+  defp do_init(model, head_model, opts, n_draft, types) do
     base_ctx_opts = forwardable_context_opts(opts)
 
     # Recurrent-state snapshots on the target, one per draft position, as
     # upstream's server sizes them (common_params_speculative.need_n_rs_seq).
-    # A hybrid target (GDN layers beside attention) then rolls a rejected draft
-    # back natively instead of saving its state every iteration and re-decoding
-    # the accepted prefix on every partial accept: measured on Qwen3.8-27B
-    # NVFP4 with DFlash 2, that re-decode was the largest cost in the loop. A
-    # DFlash drafter clamps n_draft to its block size (at most 16) after init,
-    # so the snapshots are capped there rather than sized from what was asked.
-    n_rs_seq = if type == :mtp, do: n_draft, else: min(n_draft, 16)
-    main_opts = Keyword.merge(base_ctx_opts, ctx_type: :default, n_rs_seq: n_rs_seq)
-    # Match upstream (common_speculative_init_result): the draft context is
-    # created with n_rs_seq=0, as an MTP context only for an MTP head. The
-    # drafters handle rollback themselves (MTP via cached hidden states,
-    # DFlash by re-injecting target features), not via recurrent snapshots.
-    draft_ctx_type = if type == :mtp, do: :mtp, else: :default
-    draft_opts = Keyword.merge(base_ctx_opts, ctx_type: draft_ctx_type, n_rs_seq: 0)
+    has_dflash = Enum.any?(types, &(&1 in [:dflash, :dflash2, :lilicorr, :dspark]))
+    n_rs_seq = if has_dflash, do: min(n_draft, 16), else: n_draft
+    n_verify = 1 + n_draft
+
+    main_opts =
+      Keyword.merge(base_ctx_opts,
+        ctx_type: :default,
+        n_rs_seq: n_rs_seq,
+        n_outputs_max: n_verify,
+        n_outputs_max_per_seq: n_verify
+      )
 
     with {:ok, main_ctx} <- Context.create(model, main_opts),
-         {:ok, mtp_ctx} <-
-           Context.create(head_model, Keyword.merge(draft_opts, ctx_other: main_ctx)),
+         {:ok, mtp_ctx} <- create_draft_ctx(head_model, main_ctx, base_ctx_opts, types),
+         draft_ref = if(mtp_ctx, do: mtp_ctx.ref, else: nil),
          {:ok, spec_ref} <-
-           LlamaCppEx.NIF.speculative_init(main_ctx.ref, mtp_ctx.ref, n_draft, type) do
+           LlamaCppEx.NIF.speculative_init_ex(main_ctx.ref, draft_ref, n_draft, 1, types) do
       {:ok,
        %__MODULE__{
          main_ctx: main_ctx,
@@ -315,6 +332,21 @@ defmodule LlamaCppEx.MTP do
          n_draft: LlamaCppEx.NIF.speculative_stats(spec_ref).n_draft
        }}
     end
+  end
+
+  defp create_draft_ctx(nil, _main_ctx, _base_ctx_opts, _types), do: {:ok, nil}
+
+  defp create_draft_ctx(head_model, main_ctx, base_ctx_opts, types) do
+    draft_ctx_type = if :mtp in types, do: :mtp, else: :default
+
+    draft_opts =
+      Keyword.merge(base_ctx_opts,
+        ctx_type: draft_ctx_type,
+        n_rs_seq: 0,
+        ctx_other: main_ctx
+      )
+
+    Context.create(head_model, draft_opts)
   end
 
   @doc """

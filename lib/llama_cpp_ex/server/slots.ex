@@ -60,28 +60,72 @@ defmodule LlamaCppEx.Server.Slots do
   Returns `{seq_id, lcp}` — the caller needs the match length too, and used to
   recompute it against the chosen slot (~69 µs wasted per request at a 32k
   prompt). `nil` when there are no idle slots.
+
+  ## Options
+
+    * `:prompt_len` - Precomputed `length(tokens)` to avoid recounting.
+    * `:scope` - When provided via `{:scope, term}`, only idle slots with the
+      same `:cache_scope` are considered for prefix reuse (preventing one tenant
+      from picking and evicting another tenant's hot cache); LRU fallback still
+      considers all idle slots.
+    * `:seq_rm_kind` - When `:full` (hybrid GDN models), partial trims cannot be
+      reused, so only exact-prefix slots (`lcp == slot.cached_pos`) qualify for
+      similarity reuse.
   """
-  def pick_cached_slot([], _tokens), do: nil
+  def pick_cached_slot(idle_slots, tokens, opts \\ [])
+
+  def pick_cached_slot([], _tokens, _opts), do: nil
 
   # No prompt means no prefix to match, and `lcp / prompt_len` below would be a
   # division by zero. Reachable only through direct use of this module —
   # `LlamaCppEx.Server` rejects an empty prompt at its call boundary — but the
   # guard belongs with the arithmetic, not with one of its callers.
-  def pick_cached_slot(idle_slots, []), do: {pick_lru_slot(idle_slots), 0}
+  def pick_cached_slot(idle_slots, [], _opts), do: {pick_lru_slot(idle_slots), 0}
 
-  def pick_cached_slot(idle_slots, tokens) do
-    prompt_len = length(tokens)
+  def pick_cached_slot(idle_slots, tokens, opts) do
+    prompt_len = Keyword.get_lazy(opts, :prompt_len, fn -> length(tokens) end)
+    filter_scope? = Keyword.has_key?(opts, :scope)
+    scope = Keyword.get(opts, :scope)
+    seq_rm_kind = Keyword.get(opts, :seq_rm_kind, :part)
 
-    {best_id, best_lcp} =
-      idle_slots
-      |> Enum.map(fn {id, slot} -> {id, common_prefix_length(tokens, slot.cached_tokens)} end)
-      |> Enum.max_by(fn {_id, lcp} -> lcp end)
+    candidates =
+      if filter_scope? do
+        Enum.filter(idle_slots, fn {_id, slot} -> slot.cache_scope == scope end)
+      else
+        idle_slots
+      end
 
-    if best_lcp / prompt_len > 0.1 do
-      {best_id, best_lcp}
-    else
-      {pick_lru_slot(idle_slots), 0}
+    case best_similarity_slot(candidates, tokens, prompt_len, seq_rm_kind) do
+      {best_id, best_lcp} when best_lcp / prompt_len > 0.1 ->
+        {best_id, best_lcp}
+
+      _ ->
+        {pick_lru_slot(idle_slots), 0}
     end
+  end
+
+  defp best_similarity_slot([], _tokens, _prompt_len, _seq_rm_kind), do: nil
+
+  defp best_similarity_slot(candidates, tokens, prompt_len, seq_rm_kind) do
+    max_reuse = prompt_len - 1
+
+    Enum.reduce(candidates, nil, fn {id, slot}, best ->
+      lcp = common_prefix_length(tokens, slot.cached_tokens)
+
+      usable? =
+        if seq_rm_kind == :full do
+          capped = min(lcp, max_reuse)
+          capped > 0 and capped == slot.cached_pos
+        else
+          lcp > 0
+        end
+
+      cond do
+        not usable? -> best
+        best == nil or lcp > elem(best, 1) -> {id, lcp}
+        true -> best
+      end
+    end)
   end
 
   @doc """

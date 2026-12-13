@@ -102,15 +102,24 @@ defmodule LlamaCppEx.NIFGuardsTest do
     {:state_seq_get_size, 2, :state_seq_get_size, :raise},
     {:state_seq_get_data, 2, :state_seq_get_data, :raise},
     {:state_seq_set_data, 3, :state_seq_set_data, :atom},
+    {:state_seq_get_size_ext, 3, :state_seq_get_size_ext, :raise},
+    {:state_seq_get_data_ext, 3, :state_seq_get_data_ext, :raise},
+    {:state_seq_set_data_ext, 4, :state_seq_set_data_ext, :atom},
+    {:state_seq_save_file, 4, :state_seq_save_file, :message},
+    {:state_seq_load_file, 4, :state_seq_load_file, :message},
+    {:speculative_seq_begin, 3, :speculative_seq_begin, :atom},
     {:embed_decode, 3, :embed_decode, :message},
     {:embed_batch_decode, 2, :embed_batch_decode, :message},
     {:batch_eval_sample, 4, :batch_eval_sample_purgeable, :message},
+    {:batch_eval_sample_spec, 6, :batch_eval_sample_spec_purgeable, :message},
+    {:batch_eval_sample_spec, 6, :batch_eval_sample_spec_slots, :message},
     {:get_embeddings, 3, :get_embeddings, :lookup},
     {:prefill, 3, :prefill, :upstream},
     {:decode_batch, 3, :decode_batch, :upstream},
     {:decode_token, 4, :decode_token, :upstream},
     {:batch_eval, 2, :batch_eval, :upstream},
-    {:batch_eval_sample, 4, :batch_eval_sample_entries, :upstream}
+    {:batch_eval_sample, 4, :batch_eval_sample_entries, :upstream},
+    {:batch_eval_sample_spec, 6, :batch_eval_sample_spec_entries, :upstream}
   ]
 
   defp probe(:memory_seq_rm, seq, f), do: NIF.memory_seq_rm(f.ctx.ref, seq, 0, -1)
@@ -121,6 +130,21 @@ defmodule LlamaCppEx.NIFGuardsTest do
   defp probe(:state_seq_get_size, seq, f), do: NIF.state_seq_get_size(f.ctx.ref, seq)
   defp probe(:state_seq_get_data, seq, f), do: NIF.state_seq_get_data(f.ctx.ref, seq)
   defp probe(:state_seq_set_data, seq, f), do: NIF.state_seq_set_data(f.ctx.ref, f.blob, seq)
+  defp probe(:state_seq_get_size_ext, seq, f), do: NIF.state_seq_get_size_ext(f.ctx.ref, seq, 1)
+  defp probe(:state_seq_get_data_ext, seq, f), do: NIF.state_seq_get_data_ext(f.ctx.ref, seq, 1)
+
+  defp probe(:state_seq_set_data_ext, seq, f),
+    do: NIF.state_seq_set_data_ext(f.ctx.ref, f.blob, seq, 1)
+
+  defp probe(:state_seq_save_file, seq, f),
+    do: NIF.state_seq_save_file(f.ctx.ref, "/tmp/llama_guard_unused.kv", seq, f.tokens)
+
+  defp probe(:state_seq_load_file, seq, f),
+    do: NIF.state_seq_load_file(f.ctx.ref, "/tmp/llama_guard_unused.kv", seq, 64)
+
+  defp probe(:speculative_seq_begin, seq, f),
+    do: NIF.speculative_seq_begin(f.spec, seq, f.tokens)
+
   defp probe(:embed_decode, seq, f), do: NIF.embed_decode(f.ctx.ref, f.tokens, seq)
   defp probe(:get_embeddings, seq, f), do: NIF.get_embeddings(f.ctx.ref, seq, 2)
   defp probe(:prefill, seq, f), do: NIF.prefill(f.ctx.ref, f.tokens, seq)
@@ -143,6 +167,15 @@ defmodule LlamaCppEx.NIFGuardsTest do
   # deliberately valid so only the purge id is out of range.
   defp probe(:batch_eval_sample_purgeable, seq, f),
     do: NIF.batch_eval_sample(f.ctx.ref, [{hd(f.tokens), 0, 0, true}], [], [seq])
+
+  defp probe(:batch_eval_sample_spec_purgeable, seq, f),
+    do: NIF.batch_eval_sample_spec(f.ctx.ref, f.spec, [{hd(f.tokens), 0, 0, true}], [], [], [seq])
+
+  defp probe(:batch_eval_sample_spec_slots, seq, f),
+    do: NIF.batch_eval_sample_spec(f.ctx.ref, f.spec, [], [{seq, hd(f.tokens), 0, 4}], [], [])
+
+  defp probe(:batch_eval_sample_spec_entries, seq, f),
+    do: NIF.batch_eval_sample_spec(f.ctx.ref, f.spec, [{hd(f.tokens), 0, seq, true}], [], [], [])
 
   defp assert_rejected(:raise, label, fun) do
     error = assert_raise ErlangError, fun
@@ -185,7 +218,8 @@ defmodule LlamaCppEx.NIFGuardsTest do
   defp fixtures(%{ctx: ctx, tokens: tokens, model: model}) do
     {:ok, sampler} = Sampler.create(model, temp: 0.0)
     {:ok, blob} = NIF.state_seq_get_data(ctx.ref, 0)
-    %{ctx: ctx, tokens: tokens, model: model, sampler: sampler, blob: blob}
+    {:ok, spec} = NIF.speculative_init_ex(ctx.ref, nil, 4, @n_seq_max, [:ngram_simple])
+    %{ctx: ctx, tokens: tokens, model: model, sampler: sampler, blob: blob, spec: spec}
   end
 
   describe "seq_id bounds, enumerated over the whole surface" do
