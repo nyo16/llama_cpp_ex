@@ -635,7 +635,7 @@ bool rpc_wait_until_listening(const std::string& host, const std::string& port, 
 // the major version (the server's "client needs upgrade to protocol v%d.x"),
 // so a major bump stops the build here instead of failing every probe at run
 // time.
-static_assert(RPC_PROTO_MAJOR_VERSION == 11,
+static_assert(RPC_PROTO_MAJOR_VERSION == 12,
               "RPC protocol major changed: re-check rpc_probe_hello against "
               "rpc_msg_hello_req/rsp and RPC_CMD_HELLO in ggml-rpc.cpp");
 

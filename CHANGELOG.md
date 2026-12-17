@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.8.82
+
+llama.cpp bumped from `65c49a2e2` to `bca9a7498` (203 commits, `b13415+9`, llama.cpp `1.2.0-dev` / ggml `1.3.0`).
+
+- **Decisions**:
+  - Ports `lfm3-d1` / `lfm3-d1-omni` typed answers and request options (#33987, #34908) to `LlamaCppEx.Decision` and `LlamaCppEx.decide/4`: multi-label `multiple: true` `:choice` questions, `:number` grid estimation questions (`:range`, `:step`, `:unit`, with model calibration tables), `:score_readout` (`:median` | `:mean` | `:argmax`), `:abstain_below`, and `:set_size` (with automatic ubatch-aware set splitting). Caller text in `:unit` and multi-label option keys/descriptions is guarded against special-token injection. Image-only `:box` / `:boxes` questions are rejected cleanly since the build has no libmtmd.
+  - Enforces upstream's `llama_n_spans_max` cap on joint decision prompts (#34514), uses `no_realloc` for decision models (#34579), and adds Clef 2 model support (`clef2`, #34533).
+- **RPC**: protocol moves from 11.0.0 to **12.0.0** for the dedicated single-op `SUPPORTS_OP` command (`RPC_CMD_SUPPORTS_OP_BATCH` + `RPC_CMD_SUPPORTS_OP`, #34414) and server-side cached-graph cleanup on buffer free (#34669). A v0.8.81 (protocol 11) worker is incompatible; run worker and client from the same release.
+- **Models & Quantization**: adds `PTQ1_0` ternary quantization at group 128 (#29672), degrades-one delta-KL automatic quantization allocation (#33794), Hadamard-folded weights for Qwen4-Exp (#34647), Qwen4-35B-A3B DFlash2 fixes (#33695, #34791), erf GELU for Spark and DFlash (#34431), Qwen3.5/Qwen3.5-MoE `inp_out_ids` crop before `wo` (#34046), and rejects LoRA adapters with a mismatched expert count (#29144).
+- **MoE cache & memory**: borrows large prefill scratch space as MoE cache during decode (#33473), computes CPU share within the graph (#34267), optimizes `MUL_MAT_ID` for MoE cache (#34173), deduplicates physical expert banks across looped MoE layers (#33130), binds cached experts per device (#34911), shares draft context compute buffers with its target (#34202), and disables mmap prefetch on oversized models (#34074).
+- **Speculative decoding, Grammar & Chat**: drops draft sampler for Markov-context DSpark drafts and greedy draw chains (#34340), skips grammar successor expansion without matching candidates (#34438), keeps Jinja input marking through `split`, `join`, and `tojson` (#33388), and fixes `chat_mark_continuation` (#34560).
+- **Backends (Metal / CUDA / CPU / Vulkan)**: Metal fixes non-intersecting touching memory ranges (#34985), FA `kv_rows` gather for non-multiple-of-16 head sizes (#34789), and BF16 `im2col` (#34283). CUDA adds BF16 `MUL_MAT`/`MUL_MAT_ID` outputs (#33024), BF16 `SSM_CONV`/`GATED_DELTA_NET` (#34215), BF16 residual fusion (#33381), Q4_0/Q8_0 K/V tile kernel (#31234), Blackwell wider MoE MMQ tiles (#34769), NCCL F16/BF16 native AllReduce (#34659), and Gate/Up/SwiGLU fusion (#34973). CPU adds quantized/asymmetric KV tiled flash attention (#33664), AVX-VNNI Q4_K 8x8 repack GEMM (#33343), and prefetch improvements (#34580).
+- **Server**: fixes a v0.8.81 regression where `Slots.pick_cached_slot/3` returning `{seq_id, 0}` on its LRU fallback bypassed `common_prefix_length` recomputation in `LlamaCppEx.Server`, suppressing `:prefix_instability` telemetry and hybrid checkpoint restoration on `:full` models (e.g. Qwen3.5).
+
 ## v0.8.81
 
 Performance, speculative decoding, prefix caching, grammar caching, and embedding optimizations (#138):

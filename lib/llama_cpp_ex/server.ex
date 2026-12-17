@@ -1740,8 +1740,12 @@ defmodule LlamaCppEx.Server do
        when slot.cache_scope != scope,
        do: 0
 
+  # Only trust a positive precomputed `lcp`: `pick_cached_slot/3` returns `0`
+  # on its LRU fallback (including `:full` partial matches), so recomputing
+  # when `lcp == 0` preserves both prefix-instability detection and hybrid
+  # checkpoint restoration without costing a walk on cache hits.
   defp compute_raw_own_match(_slot, _tokens, max_reuse, true, _scope, lcp)
-       when is_integer(lcp),
+       when is_integer(lcp) and lcp > 0,
        do: min(lcp, max_reuse)
 
   defp compute_raw_own_match(slot, tokens, max_reuse, true, _scope, _lcp),

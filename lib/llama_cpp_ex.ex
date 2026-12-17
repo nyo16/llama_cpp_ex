@@ -1124,8 +1124,10 @@ defmodule LlamaCppEx do
   @spec decide(Model.t(), term(), Decision.questions(), keyword()) ::
           {:ok, Decision.result()} | {:error, String.t()}
   def decide(%Model{} = model, state, questions, opts \\ []) do
-    with {:ok, decision} <- Decision.new(model, opts) do
-      Decision.decide(decision, state, questions)
+    {decide_opts, new_opts} = Keyword.split(opts, Decision.decide_option_keys())
+
+    with {:ok, decision} <- Decision.new(model, new_opts) do
+      Decision.decide(decision, state, questions, decide_opts)
     end
   end
 end
