@@ -564,6 +564,32 @@ BOS/EOS/SEP rules are untouched, so `input_tokenize.cpp` needs nothing.
 #33620), routing caller text through `caller_text_guard` and
 `tokenize_pieces` (`input_policy::strict`) per prompt part.
 
+Re-checked at `bca9a7498` (b13415+9), covering the 203 commits from
+`65c49a2e2`, as a source diff: #1, #2 and #3 are as above.
+`ggml-cpu/CMakeLists.txt` adds `GGML_AVX512_VBMI` in the MSVC branch (#34492);
+the `-mcpu=native` probe is untouched. The `ggml-cuda.cu` diff covers BF16
+activations/fusions, MMQ/MMVF improvements, and header cleanup, none of it near
+`ggml_backend_cuda_comm_init`. `ggml_backend_rpc_start_server` keeps its `void`
+signature. Not re-measured: no Spark for this bump.
+
+RPC moves from protocol 11.0.0 to **12.0.0**: #34414 splits `SUPPORTS_OP` into
+`RPC_CMD_SUPPORTS_OP_BATCH` and a dedicated single-op `RPC_CMD_SUPPORTS_OP`,
+and #34669 erases server cached graphs when a buffer is freed. The `HELLO`
+command (`14`) and `rpc_msg_hello_req`/`rsp` layouts are unchanged, so
+`rpc_probe_hello` only needed its `static_assert` updated to 12. An 11.x worker
+is incompatible.
+
+`llama_model_default_params` and `llama_context_default_params` are untouched.
+`src/llama-vocab.cpp` only refactors `llm_tokenizer_bpe::get_pre`;
+`tokenizer_st_partition`, `cache_special_tokens`, and the BOS/EOS/SEP rules are
+untouched, so `input_tokenize.cpp` needs nothing. The decision port is updated
+to `bca9a7498` for `llama_n_spans_max` (#34514) and `lfm3-d1` / `lfm3-d1-omni`
+typed answers (`multiple: true` choices, `:number` grids with calibration
+tables) and request options (`score_readout`, `abstain_below`, `set_size`,
+#33987, #34908), with caller text in `:unit` and multi-label keys/descriptions
+guarded as input spans and verified against upstream `llama-server` on
+`tinylaya`, `tinyopenjev`, and `d1-2B`.
+
 | # | Upstream defect | Our workaround | Still needed? |
 |---|---|---|---|
 | 1 | `GGML_NATIVE=ON` makes ggml's `-mcpu=native` probe resolve to **base ARMv8-A** on Cortex-X925/A725 with GCC 13.3 — silently, with a soft CMake warning and exit 0. Costs every `sdot`/`smmla`/SVE kernel. | `LLAMA_CPU_ARM_ARCH` + `LLAMA_CUDA_ARCH` in the `Makefile`, which must be set together. See [DGX Spark](dgx-spark.md) and [Cross-Platform Builds](cross-platform-builds.md). | `scripts/spark/verify-build-flags.sh` on an aarch64 host. If a default build (no `LLAMA_CPU_ARM_ARCH`) now reports non-zero `sdot`/`smmla`, upstream fixed the probe. |

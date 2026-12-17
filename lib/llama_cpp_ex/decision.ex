@@ -67,18 +67,26 @@ defmodule LlamaCppEx.Decision do
 
   `questions` maps a question id to a question. Each question has:
 
-    * `:type` - `:choice`, `:score` or `:noul` (strings work too).
+    * `:type` - `:choice`, `:score` or `:noul` (strings work too). `:lfm3_d1`
+      and `:lfm3_d1_omni` also support `:number` (with `:range`, optional
+      `:step`, optional `:unit`).
     * `:instructions` - the question. A string, or any JSON-encodable term,
-      which the model is given as JSON text.
+      which the model is given as JSON text (for `:lfm3_d1` and `:lfm3_d1_omni`,
+      formatted like Python's `str()`).
     * `:criteria` - depends on `:type`:
       * `:choice` - the options, mapping each option key to its description
         (`nil` for none). The number of options is capped by the model: 52
         for openjev, 255 for laya, clef, cloudflare-clef-omni, pplx-decider,
         vllm-decision2, vllm-d3, lfm2-d1, lfm2-d1-omni, lfm3-d1,
-        lfm3-d1-omni, granite-switch and h2o-lightning.
+        lfm3-d1-omni, granite-switch and h2o-lightning. On `:lfm3_d1` and
+        `:lfm3_d1_omni`, pass `multiple: true` to answer yes or no for each
+        option independently.
       * `:score` - a list of 2 to 10 level descriptions, lowest first (1 to
         255 for h2o-lightning).
       * `:noul` - optional; `%{"true" => ..., "false" => ...}` descriptions.
+    * `:range`, `:step`, `:unit` - `:lfm3_d1` and `:lfm3_d1_omni` `:number`
+      questions: `[low, high]` range, optional positive `:step` dividing the
+      range (at most 128 grid values), optional `:unit` string.
 
   Clef and Clef Omni decide the questions of a request jointly. Lfm3-d1 and
   lfm3-d1-omni pack up to 16 text questions after one state. Other types answer
@@ -99,13 +107,17 @@ defmodule LlamaCppEx.Decision do
 
   ## Answers
 
-    * `:choice` - `%{type: :choice, choice: key, probabilities: %{key => p}, confidence: c}`
+    * `:choice` - `%{type: :choice, choice: key, probabilities: %{key => p}, confidence: c}`,
+      or for `multiple: true`, `%{type: :choice, choices: [key, ...], probabilities: %{key => p}}`.
     * `:score` - `%{type: :score, score: s, legend: %{0 => desc, ...},
       probabilities: %{0 => p, ...}, confidence: c}`, where `score` is the
       probability-weighted level index and can fall between two levels
-      (lfm3-d1 and lfm3-d1-omni: the median level, a whole number).
+      (lfm3-d1 and lfm3-d1-omni default to the median level, configurable via
+      `:score_readout`).
     * `:noul` - `%{type: :noul, noul: p}`, the probability that the answer is
       true.
+    * `:number` - `%{type: :number, number: median, interval: [p10, p90], unit: unit}`
+      (`:lfm3_d1` and `:lfm3_d1_omni`).
 
   `confidence` runs from 0 (every option equally likely) to 1; vllm-decision2
   and vllm-d3 compute it from the normalized entropy of the probabilities, and
@@ -203,6 +215,11 @@ defmodule LlamaCppEx.Decision do
             confidence: float()
           }
           | %{
+              type: :choice,
+              choices: [id()],
+              probabilities: %{optional(id()) => float()}
+            }
+          | %{
               type: :score,
               score: float(),
               legend: %{optional(non_neg_integer()) => term()},
@@ -210,6 +227,12 @@ defmodule LlamaCppEx.Decision do
               confidence: float()
             }
           | %{type: :noul, noul: float()}
+          | %{
+              type: :number,
+              number: float(),
+              interval: [float()],
+              unit: String.t() | nil
+            }
 
   @type result :: %{
           answers: %{optional(id()) => answer()},
@@ -260,6 +283,10 @@ defmodule LlamaCppEx.Decision do
 
   # :n_batch is a tuning key already; :n_ctx is structural, read here.
   @new_opt_keys Enum.uniq([:n_ctx | Context.tuning_option_keys()])
+  @decide_opt_keys [:score_readout, :abstain_below, :set_size]
+
+  @doc false
+  def decide_option_keys, do: @decide_opt_keys
 
   @doc """
   The decision type of a model.
@@ -353,12 +380,22 @@ defmodule LlamaCppEx.Decision do
   `:instructions`, an unknown `:type`, too many options, a prompt that does not
   fit the context) with the same messages as llama-server.
 
+  ## Options (`:lfm3_d1` and `:lfm3_d1_omni` only)
+
+    * `:score_readout` - `:median` (default), `:mean`, or `:argmax`.
+    * `:abstain_below` - Share in `(0, 1]` below which a `:choice` with an
+      "I don't know" option abstains.
+    * `:set_size` - Positive integer number of questions packed per forward
+      pass (default 16, shrunk automatically if needed to fit the micro-batch
+      or 256 readout positions).
+
   Raises `ArgumentError` if two question ids, or two option keys of one
-  question, turn into the same string.
+  question, turn into the same string, or if an unknown option key is passed.
   """
-  @spec decide(t(), term(), questions()) :: {:ok, result()} | {:error, String.t()}
-  def decide(%__MODULE__{ref: ref}, state, questions) do
-    {request, ids} = encode_request(state, questions)
+  @spec decide(t(), term(), questions(), keyword()) :: {:ok, result()} | {:error, String.t()}
+  def decide(%__MODULE__{ref: ref}, state, questions, opts \\ []) do
+    Options.validate!(opts, @decide_opt_keys, "LlamaCppEx.Decision.decide/4")
+    {request, ids} = encode_request(state, questions, opts)
 
     with {:ok, response} <- LlamaCppEx.NIF.decision_decide(ref, request) do
       {:ok, decode_response(response, ids)}
@@ -376,7 +413,7 @@ defmodule LlamaCppEx.Decision do
   # the option keys of that question as given, so the answers come back keyed
   # the way the caller wrote them.
 
-  defp encode_request(state, questions) do
+  defp encode_request(state, questions, opts) do
     pairs = pairs!(questions, "questions")
     check_unique!(pairs, "question id")
 
@@ -386,7 +423,14 @@ defmodule LlamaCppEx.Decision do
         {{key_string(id), object(fields)}, Map.put(ids, key_string(id), {id, keys})}
       end)
 
-    request = object([{"state", JSON.encode_to_iodata!(state)}, {"questions", object(encoded)}])
+    extra =
+      Enum.map(opts, fn {key, value} ->
+        {key_string(key), JSON.encode_to_iodata!(value)}
+      end)
+
+    request =
+      object([{"state", JSON.encode_to_iodata!(state)}, {"questions", object(encoded)}] ++ extra)
+
     {IO.iodata_to_binary(request), ids}
   end
 
@@ -488,6 +532,16 @@ defmodule LlamaCppEx.Decision do
     }
   end
 
+  defp decode_answer(%{"type" => "choice", "choices" => choices} = answer, keys) do
+    option = &Map.get(keys, &1, &1)
+
+    %{
+      type: :choice,
+      choices: Enum.map(choices, option),
+      probabilities: Map.new(answer["probabilities"], fn {key, p} -> {option.(key), p} end)
+    }
+  end
+
   defp decode_answer(%{"type" => "choice"} = answer, keys) do
     option = &Map.get(keys, &1, &1)
 
@@ -512,5 +566,14 @@ defmodule LlamaCppEx.Decision do
 
   defp decode_answer(%{"type" => "noul"} = answer, _keys) do
     %{type: :noul, noul: answer["noul"]}
+  end
+
+  defp decode_answer(%{"type" => "number"} = answer, _keys) do
+    %{
+      type: :number,
+      number: answer["number"],
+      interval: answer["interval"],
+      unit: answer["unit"]
+    }
   end
 end

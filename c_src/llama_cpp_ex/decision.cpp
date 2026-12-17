@@ -2,7 +2,7 @@
 // of tools/server/server-context.cpp (send_decision, the batch layout rules and
 // the /v1/systemone handler). See decision.h for scope.
 //
-// Ported at 65c49a2e2. Functions that are upstream's carry its name in a
+// Ported at bca9a7498. Functions that are upstream's carry its name in a
 // trailing comment so a bump can diff them one by one; everything below the
 // "evaluation" banner replaces server slots and is ours.
 
@@ -40,6 +40,9 @@ enum question_type {
     QUESTION_CHOICE,
     QUESTION_SCORE,
     QUESTION_NOUL,
+    QUESTION_NUMBER, // lfm3-d1: an estimate on a grid of values
+    QUESTION_BOX,    // lfm3-d1: where something is in the picture (rejected: no libmtmd)
+    QUESTION_BOXES,  // lfm3-d1: every instance in the picture (rejected: no libmtmd)
 };
 
 struct decision_option {
@@ -52,6 +55,21 @@ struct decision_question {
     question_type type;
     json instructions;
     std::vector<decision_option> options; // in the order of the model outputs
+
+    // lfm3-d1
+    bool   multiple = false;   // choice: each option is its own yes or no
+    double low      = 0.0;     // number: the range of the grid
+    double high     = 0.0;
+    size_t n_values = 0;       // number: the size of the grid
+    json   unit     = nullptr; // number: null or text
+    size_t n_blocks = 0;       // boxes: the most instances read
+};
+
+// lfm3-d1: the request options of d1 api.py
+struct decision_params {
+    std::string score_readout = "median"; // a score answer: "mean", "median" or "argmax" level
+    double      abstain_below = 0.0;      // a choice picks its "I don't know" option if the best other one is below this share, 0 = off
+    size_t      set_size      = 0;        // questions read in one pass, 0 = the model's
 };
 
 // One prompt and where to read its outputs. Mirrors server_task::decision plus
@@ -94,6 +112,9 @@ const char * question_type_name(question_type type) { // decision_question_type_
         case QUESTION_CHOICE: return "choice";
         case QUESTION_SCORE:  return "score";
         case QUESTION_NOUL:   return "noul";
+        case QUESTION_NUMBER: return "number";
+        case QUESTION_BOX:    return "box";
+        case QUESTION_BOXES:  return "boxes";
     }
     return "";
 }
@@ -108,6 +129,138 @@ const size_t DECISION_H2O_MAX_STATE_TOKENS = 32000;
 // the recursive functions of this file walk request JSON, a deeper value would overflow the stack
 // (unreachable through the NIF, which refuses a request nested deeper than 64 levels before parsing it)
 const int RECURSIVE_LIMIT = 128;
+
+// lfm3-d1 prompt
+const std::string D1_HEAD      = "<|startoftext|><|im_start|>user\n";
+const std::string D1_HEADER    = "QUESTION:\n";
+const std::string D1_ASSISTANT = "<|im_end|>\n<|im_start|>assistant\n";
+
+// lfm3-d1: a number question has at most this many values (d1 prompt.py Estimate)
+const size_t D1_MAX_VALUES = 128;
+// lfm3-d1: a boxes question reads this many instances at most (d1 box.py INSTANCES, prompt 1)
+const size_t D1_BOX_INSTANCES = 16;
+// lfm3-d1: the calibration tables of the typed answers (d1 calibration.json)
+const char * const D1_CALIBRATION_TABLES[] = {
+    "found:text", "found:number", "found:date", "found:box", "box", "estimate", "multiple", "found:boxes", "boxes"
+};
+
+// python bool() of a JSON value
+bool is_truthy(const json & val) { // decision_is_truthy
+    return !(val.is_null() || (val.is_boolean() && !val.get<bool>()) || (val.is_number() && val.get<double>() == 0.0) ||
+        (val.is_string() && val.get<std::string>().empty()) || ((val.is_array() || val.is_object()) && val.empty()));
+}
+
+// lfm3-d1: the questions read at their own slots, with their own answer
+bool is_typed(const decision_question & question) { // decision_is_typed
+    return question.multiple || question.type == QUESTION_NUMBER || question.type == QUESTION_BOX || question.type == QUESTION_BOXES;
+}
+
+// lfm3-d1: the values of a number question, d1 grid.py
+std::vector<double> decision_grid(const decision_question & question) { // decision_grid
+    const double step = (question.high - question.low) / (question.n_values - 1);
+    std::vector<double> values;
+    for (size_t i = 0; i + 1 < question.n_values; i++) {
+        values.push_back(question.low + i * step);
+    }
+    values.push_back(question.high);
+    return values;
+}
+
+// lfm3-d1: the codes a number is read with if its values are not number tokens (d1 prompt.py grid_question)
+decision_question grid_question(const decision_question & question) { // decision_grid_question
+    decision_question out;
+    // a score up to 10 values, else a choice
+    out.type = question.n_values <= 10 ? QUESTION_SCORE : QUESTION_CHOICE;
+    for (size_t i = 0; i < question.n_values; i++) {
+        out.options.push_back({std::to_string(i), json()});
+    }
+    return out;
+}
+
+decision_question yes_no() { // decision_yes_no
+    decision_question out;
+    out.type    = QUESTION_NOUL;
+    out.options = {{"true", json()}, {"false", json()}};
+    return out;
+}
+
+// python math.isclose(a, b, abs_tol=abs_tol)
+bool is_close(double a, double b, double abs_tol) { // decision_is_close
+    return std::fabs(a - b) <= std::max(1e-9 * std::max(std::fabs(a), std::fabs(b)), abs_tol);
+}
+
+// lfm3-d1: a box is read in the one picture of the prompt (d1 runner.py).
+// This build has no libmtmd, so n_images is always 0.
+void check_box_media(const std::vector<decision_question> & questions) { // decision_check_box_media
+    const bool has_box = std::any_of(questions.begin(), questions.end(), [](const decision_question & q) {
+        return q.type == QUESTION_BOX || q.type == QUESTION_BOXES;
+    });
+    if (has_box) {
+        throw std::invalid_argument("a box or boxes question reads exactly one picture, this request has 0");
+    }
+}
+
+// lfm3-d1: the number of prompt positions a question is read at
+size_t n_positions(const decision_question & question) { // decision_n_positions
+    switch (question.type) {
+        case QUESTION_BOX:   return 5;
+        case QUESTION_BOXES: return 5 * question.n_blocks;
+        default:             return question.multiple ? question.options.size() : 1;
+    }
+}
+
+// lfm3-d1: number of tokens of the state, then of each question in order, from the tasks of fill_task_set()
+std::vector<size_t> decision_set_tokens(const std::vector<decision_task> & tasks) { // server_decision_set_tokens
+    std::vector<size_t> n_tokens = { 0 };
+    for (const auto & task : tasks) {
+        size_t n_state = 0;
+        int32_t last = 0;
+        for (const int32_t scope : task.attn_scope) {
+            if (scope == 0) {
+                n_state++;
+                continue;
+            }
+            if (scope != last) {
+                n_tokens.push_back(0);
+                last = scope;
+            }
+            n_tokens.back()++;
+        }
+        n_tokens[0] = n_state;
+    }
+    return n_tokens;
+}
+
+// lfm3-d1: value through increasing knots, linear between them, flat past the ends (d1 calibration.py)
+double decision_through(const std::vector<std::pair<double, double>> & knots, double value) { // decision_through
+    if (knots.empty()) {
+        return value;
+    }
+    const size_t i = std::lower_bound(knots.begin(), knots.end(), value, [](const auto & knot, double v) { return knot.first < v; }) - knots.begin();
+    if (i == 0) {
+        return knots.front().second;
+    }
+    if (i == knots.size()) {
+        return knots.back().second;
+    }
+    const auto & [a, pa] = knots[i - 1];
+    const auto & [b, pb] = knots[i];
+    return pa + (value - a) * (pb - pa) / (b - a);
+}
+
+std::vector<double> decision_softmax(const float * scores, size_t n) { // decision_softmax
+    const double s_max = *std::max_element(scores, scores + n);
+    std::vector<double> probs(n);
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        probs[i] = std::exp((double) scores[i] - s_max);
+        sum += probs[i];
+    }
+    for (double & p : probs) {
+        p /= sum;
+    }
+    return probs;
+}
 
 std::invalid_argument too_deep() {
     return std::invalid_argument("JSON is nested more than " + std::to_string(RECURSIVE_LIMIT) + " levels deep");
@@ -448,6 +601,95 @@ void py_dump(std::string & out, const json & val, int indent, int level, const s
     }
 }
 
+// python str.isprintable() of a code point above ASCII, for the common characters
+bool py_is_printable(uint32_t cpt) { // decision_py_is_printable
+    return !(cpt <= 0xA0 || cpt == 0xAD || cpt == 0x1680 || (cpt >= 0x2000 && cpt <= 0x200F) || (cpt >= 0x2028 && cpt <= 0x202F) ||
+        (cpt >= 0x205F && cpt <= 0x206F) || cpt == 0x3000 || cpt == 0xFEFF || (cpt >= 0xFFF9 && cpt <= 0xFFFB) ||
+        (cpt >= 0xE000 && cpt <= 0xF8FF) || cpt >= 0xF0000);
+}
+
+// python repr() of a string
+std::string py_quote(const std::string & text) { // decision_py_quote
+    const char quote = text.find('\'') != std::string::npos && text.find('"') == std::string::npos ? '"' : '\'';
+    std::string out(1, quote);
+    for (size_t i = 0; i < text.size();) {
+        const size_t start = i;
+        const uint32_t c = utf8_next(text, i);
+        if (c == (uint32_t) quote || c == '\\') {
+            out += std::string("\\") + (char) c;
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c < 0x20 || c == 0x7F) {
+            out += string_format("\\x%02x", c);
+        } else if (c < 0x7F || py_is_printable(c)) {
+            out.append(text, start, i - start);
+        } else {
+            out += c <= 0xFF ? string_format("\\x%02x", c) : c <= 0xFFFF ? string_format("\\u%04x", c) : string_format("\\U%08x", c);
+        }
+    }
+    return out + quote;
+}
+
+// python repr() of a JSON value
+std::string py_repr(const json & val, int depth = 0) { // decision_py_repr
+    if (depth >= RECURSIVE_LIMIT) {
+        throw too_deep();
+    }
+    if (val.is_null()) {
+        return "None";
+    }
+    if (val.is_boolean()) {
+        return val.get<bool>() ? "True" : "False";
+    }
+    if (val.is_number_integer()) {
+        return val.dump();
+    }
+    if (val.is_number()) {
+        return py_float(val.get<double>());
+    }
+    if (val.is_string()) {
+        return py_quote(val.get<std::string>());
+    }
+    std::string out;
+    if (val.is_array()) {
+        for (const auto & item : val) {
+            out += (out.empty() ? "" : ", ") + py_repr(item, depth + 1);
+        }
+        return "[" + out + "]";
+    }
+    for (const auto & [key, item] : val.items()) {
+        out += (out.empty() ? "" : ", ") + py_quote(key) + ": " + py_repr(item, depth + 1);
+    }
+    return "{" + out + "}";
+}
+
+// python str() of a JSON value
+std::string py_text(const json & val) { // decision_py_text
+    return val.is_string() ? val.get<std::string>() : py_repr(val);
+}
+
+// lfm3-d1: the option of a choice that says the answerer does not know (d1 api.py abstain_option), -1 if none
+int abstain_option(const decision_question & question, std::string (*text_of)(const json &)) { // decision_abstain_option
+    static const std::vector<std::string> idk_texts = { "i don't know", "i do not know", "i don't know the answer", "i do not know the answer" };
+    for (size_t i = 0; i < question.options.size(); i++) {
+        const json & desc = question.options[i].description;
+        std::string text = py_rstrip(py_lstrip(is_truthy(desc) ? text_of(desc) : question.options[i].key));
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+        string_replace_all(text, "\xE2\x80\x99", "'");
+        while (!text.empty() && (text.back() == '.' || text.back() == '!')) {
+            text.pop_back();
+        }
+        if (std::find(idk_texts.begin(), idk_texts.end(), text) != idk_texts.end()) {
+            return (int) i;
+        }
+    }
+    return -1;
+}
+
 std::string py_dumps(const json & val, int indent, const std::string & item_sep, const std::string & key_sep, bool ensure_ascii) { // decision_py_dumps
     std::string out;
     py_dump(out, val, indent, 0, item_sep, key_sep, ensure_ascii);
@@ -601,6 +843,40 @@ struct rendered_prompt {
     bool starts_with(size_t begin, size_t end, const std::string & prefix) const {
         return end - begin >= prefix.size() && text.compare(begin, prefix.size(), prefix) == 0;
     }
+
+    void append_template(const std::string & s) {
+        text += s;
+    }
+
+    void append_input(const std::string & s) {
+        if (!s.empty()) {
+            inputs.emplace_back(text.size(), text.size() + s.size());
+            text += s;
+        }
+    }
+
+    void append(const rendered_prompt & other) {
+        const size_t off = text.size();
+        text += other.text;
+        for (const auto & [a, b] : other.inputs) {
+            inputs.emplace_back(off + a, off + b);
+        }
+    }
+
+    void truncate(size_t len) {
+        if (len >= text.size()) {
+            return;
+        }
+        text.resize(len);
+        std::vector<std::pair<size_t, size_t>> kept;
+        for (const auto & [a, b] : inputs) {
+            if (a >= len) {
+                break;
+            }
+            kept.emplace_back(a, std::min(b, len));
+        }
+        inputs = std::move(kept);
+    }
 };
 
 // Every string of a JSON value, keys included, through guard.protect.
@@ -718,6 +994,8 @@ struct Engine::Impl {
 
     std::map<std::string, float> temperatures; // "<type>" or "<type>.<n_options bucket>"
     std::map<size_t, std::vector<float>> score_bias; // added to the scores of a score question, by number of levels
+    std::map<std::string, std::vector<std::pair<double, double>>> calibration; // (raw, calibrated) knots of a typed answer, by name
+    uint32_t n_spans_max     = 0; // max questions and options in one prompt, see llama_n_spans_max()
     size_t n_options_max    = 0;
     size_t max_input_tokens = 0; // Nemotron decision read limit
     bool   noul_true_first = false; // noul options are [true, false] instead of [false, true]
@@ -736,6 +1014,13 @@ struct Engine::Impl {
     std::string text_marker;
     size_t      max_head_tokens   = 0; // question + options
     size_t      max_option_tokens = 48;
+
+    // LFM3_D1
+    std::string d1_noul_tail; // what the template writes after the instructions of a noul question without criteria
+    std::string d1_lead;      // what the template writes after the assistant header
+    decision_question         d1_edge_grid;   // the values of a box edge
+    std::vector<llama_tokens> d1_edge_groups; // the label tokens of each value, empty if box questions are not supported
+    std::vector<std::string>  d1_edge_codes;  // the label text of each value, empty if the values are number tokens
 
     // H2O_LIGHTNING, LFM3_D1, LFM3_D1_OMNI
     std::vector<std::string> quoted_spellings; // texts of the special tokens, quoted in the input, longest first
@@ -837,6 +1122,17 @@ struct Engine::Impl {
             auto & bias = score_bias[n];
             bias.resize(n, 0.0f);
             bias[level] = std::strtof(val, nullptr);
+        }
+
+        // lfm3-d1: "<name>" -> [raw, calibrated, raw, calibrated, ...]
+        for (const char * name : D1_CALIBRATION_TABLES) {
+            const std::vector<float> values = llama_model_decision_calibration(model, name);
+            if (values.size() % 2 != 0) {
+                throw std::runtime_error(string_format("invalid decision calibration: %s", name));
+            }
+            for (size_t j = 0; j < values.size(); j += 2) {
+                calibration[name].emplace_back(values[j], values[j + 1]);
+            }
         }
 
         if (model_type == COMMON_DECISION_TYPE_OPENJEV) {
@@ -957,6 +1253,36 @@ struct Engine::Impl {
             throw std::runtime_error("unsupported decision model type: " + type_name);
         }
         type = model_type;
+        n_spans_max = llama_n_spans_max(ctx);
+
+        if (is_lfm3_d1()) {
+            // the template has no typed questions: they are written after the instructions of a noul question
+            decision_question noul;
+            noul.type         = QUESTION_NOUL;
+            noul.instructions = "";
+            noul.options      = {{"true", json()}, {"false", json()}};
+            const std::string lone = render(json(), {}, noul, 0).text;
+            const size_t pos_lead = lone.rfind(D1_ASSISTANT);
+            if (!string_starts_with(lone, D1_HEAD) || pos_lead == std::string::npos) {
+                throw std::runtime_error("unexpected layout of the decision prompt");
+            }
+            d1_noul_tail = lone.substr(D1_HEAD.size());
+            d1_lead      = lone.substr(pos_lead + D1_ASSISTANT.size());
+
+            // a box edge is read in thousandths of the picture as number tokens, else on 128 codes (d1 box.py edge_grid)
+            d1_edge_grid.low      = 0.0;
+            d1_edge_grid.high     = 0.999;
+            d1_edge_grid.n_values = 1000;
+            if (!d1_number_groups(d1_edge_grid, d1_edge_groups, 1000.0)) {
+                d1_edge_grid.high     = 1.0;
+                d1_edge_grid.n_values = 128;
+                try {
+                    d1_labels(grid_question(d1_edge_grid), d1_edge_codes, d1_edge_groups);
+                } catch (const std::exception &) {
+                    d1_edge_groups.clear();
+                }
+            }
+        }
 
         // Upstream's common_init_result forces this context shape; here the
         // context comes from Elixir, so check it rather than trust it.
@@ -1047,6 +1373,25 @@ struct Engine::Impl {
             const std::string type_name = q.contains("type") && q.at("type").is_string() ? q.at("type").get<std::string>() : std::string(is_h2o ? "choice" : "");
             const json        criteria  = q.contains("criteria") ? q.at("criteria") : json();
 
+            // lfm3-d1: the typed questions of d1 prompt.py
+            const json multiple = q.contains("multiple") ? q.at("multiple") : json(false);
+            if (!multiple.is_boolean()) {
+                throw err("\"multiple\" must be a boolean");
+            }
+            if (multiple.get<bool>() && (type_name != "choice" || !is_lfm3_d1())) {
+                throw err("\"multiple\" is only supported for a choice question of lfm3-d1 and lfm3-d1-omni");
+            }
+            question.multiple = multiple.get<bool>();
+            if (q.contains("step") && !q.contains("range")) {
+                throw err("\"step\" needs a \"range\"");
+            }
+            if (q.contains("range") && (type_name != "number" || !is_lfm3_d1())) {
+                throw err("\"range\" is only supported for a number question of lfm3-d1 and lfm3-d1-omni");
+            }
+            if (q.contains("max") && (type_name != "boxes" || !is_lfm3_d1())) {
+                throw err("\"max\" is only supported for a boxes question of lfm3-d1 and lfm3-d1-omni");
+            }
+
             if (type_name == "choice") {
                 question.type = QUESTION_CHOICE;
                 if (!criteria.is_object() || criteria.empty()) {
@@ -1114,8 +1459,49 @@ struct Engine::Impl {
                 if (noul_true_first || (noul_criteria_order && criteria.is_object() && criteria.size() == 2 && criteria.begin().key() == "true")) {
                     std::swap(question.options[0], question.options[1]);
                 }
+            } else if (type_name == "number" && is_lfm3_d1()) {
+                question.type = QUESTION_NUMBER;
+                if (!q.contains("range")) {
+                    throw err("a number question needs a \"range\", reading a number from the state is not supported");
+                }
+                const json & range = q.at("range");
+                if (!range.is_array() || range.size() != 2 || !range[0].is_number() || !range[1].is_number()) {
+                    throw err("\"range\" must be [low, high]");
+                }
+                question.low  = range[0].get<double>();
+                question.high = range[1].get<double>();
+                if (!std::isfinite(question.high - question.low) || question.low >= question.high) {
+                    throw err("\"range\" must go from low to high");
+                }
+                question.n_values = D1_MAX_VALUES;
+                if (q.contains("step")) {
+                    const json & step = q.at("step");
+                    const double n_steps = step.is_number() ? (question.high - question.low) / step.get<double>() : 0.0;
+                    // python math.isclose, a finer step is read on the maximum number of values
+                    if (!step.is_number() || step.get<double>() <= 0.0 || !std::isfinite(n_steps) || std::round(n_steps) < 1.0 ||
+                        std::fabs(n_steps - std::round(n_steps)) > 1e-9 * std::max(std::fabs(n_steps), std::fabs(std::round(n_steps)))) {
+                        throw err("\"step\" must be above 0 and divide the range");
+                    }
+                    question.n_values = (size_t) std::min((double) D1_MAX_VALUES, std::round(n_steps) + 1.0);
+                }
+                question.unit = q.contains("unit") ? q.at("unit") : json();
+                if (!question.unit.is_null() && !question.unit.is_string()) {
+                    throw err("\"unit\" must be text");
+                }
+            } else if (type_name == "box" && is_lfm3_d1()) {
+                question.type = QUESTION_BOX;
+            } else if (type_name == "boxes" && is_lfm3_d1()) {
+                question.type     = QUESTION_BOXES;
+                question.n_blocks = D1_BOX_INSTANCES;
+                if (q.contains("max")) {
+                    const json & max = q.at("max");
+                    if (!max.is_number_integer() || max.get<int64_t>() < 1 || max.get<int64_t>() > (int64_t) D1_BOX_INSTANCES) {
+                        throw err(string_format("\"max\" must be a whole number from 1 to %zu", D1_BOX_INSTANCES));
+                    }
+                    question.n_blocks = max.get<int64_t>();
+                }
             } else {
-                throw err("\"type\" must be one of: choice, score, noul");
+                throw err(is_lfm3_d1() ? "\"type\" must be one of: choice, score, noul, number, box, boxes" : "\"type\" must be one of: choice, score, noul");
             }
 
             if (question.options.size() > n_options_max) {
@@ -1125,6 +1511,37 @@ struct Engine::Impl {
             questions.push_back(std::move(question));
         }
         return questions;
+    }
+
+    decision_params parse_params(const json & body) const { // server_decision_context::parse_params
+        decision_params params;
+        for (const char * key : {"score_readout", "abstain_below", "set_size"}) {
+            if (body.contains(key) && !body.at(key).is_null() && !is_lfm3_d1()) {
+                throw std::invalid_argument(string_format("\"%s\" is only supported by lfm3-d1 and lfm3-d1-omni", key));
+            }
+        }
+        if (body.contains("score_readout") && !body.at("score_readout").is_null()) {
+            const json & readout = body.at("score_readout");
+            if (!readout.is_string() || (readout != "mean" && readout != "median" && readout != "argmax")) {
+                throw std::invalid_argument("\"score_readout\" must be one of: mean, median, argmax");
+            }
+            params.score_readout = readout.get<std::string>();
+        }
+        if (body.contains("abstain_below") && !body.at("abstain_below").is_null()) {
+            const json & share = body.at("abstain_below");
+            if (!share.is_number() || !(share.get<double>() > 0.0 && share.get<double>() <= 1.0)) {
+                throw std::invalid_argument("\"abstain_below\" must be a share in (0, 1]");
+            }
+            params.abstain_below = share.get<double>();
+        }
+        if (body.contains("set_size") && !body.at("set_size").is_null()) {
+            const json & set_size = body.at("set_size");
+            if (!set_size.is_number_integer() || set_size.get<int64_t>() < 1) {
+                throw std::invalid_argument("\"set_size\" must be a whole number from 1");
+            }
+            params.set_size = set_size.get<int64_t>();
+        }
+        return params;
     }
 
     // server_decision_context::parse_state, without media loading: this build
@@ -1300,6 +1717,17 @@ struct Engine::Impl {
         if (type == COMMON_DECISION_TYPE_LEV && question.type == QUESTION_NOUL) {
             return DECISION_LEV_N_RATINGS;
         }
+        // lfm3-d1: yes and no for each option
+        if (question.multiple) {
+            return 2 * question.options.size();
+        }
+        if (question.type == QUESTION_NUMBER) {
+            return question.n_values;
+        }
+        // presence (yes, no), then the values of the 4 edges
+        if (question.type == QUESTION_BOX || question.type == QUESTION_BOXES) {
+            return n_positions(question) / 5 * (2 + 4 * d1_edge_groups.size());
+        }
         return question.options.size();
     }
 
@@ -1400,6 +1828,148 @@ struct Engine::Impl {
             if (!is_taken) {
                 throw std::invalid_argument(string_format("no single-token label left for %zu options", n_options));
             }
+        }
+    }
+
+    bool d1_number_groups(const decision_question & question, std::vector<llama_tokens> & groups, double scale = 1.0) const { // server_decision_context::d1_number_groups
+        groups.clear();
+        for (const double value : decision_grid(question)) {
+            const double n = std::nearbyint(value * scale);
+            if (!is_close(n, value * scale, 1e-6) || std::fabs(n) > 1e15) {
+                groups.clear();
+                return false;
+            }
+            const std::string text = std::to_string((long long) n);
+            const auto toks = common_tokenize(vocab, text, false, false);
+            if (toks.size() != 1) {
+                groups.clear();
+                return false;
+            }
+            llama_tokens group = {toks[0]};
+            const auto toks_space = common_tokenize(vocab, " " + text, false, false);
+            if (toks_space.size() == 1 && toks_space[0] != toks[0]) {
+                group.push_back(toks_space[0]);
+            }
+            groups.push_back(group);
+        }
+        return true;
+    }
+
+    // server_decision_context::d1_typed_text without media; caller text (unit,
+    // option keys and descriptions) is marked as input spans so tokenize_prompt
+    // keeps special tokens out of it (#109).
+    rendered_prompt d1_typed_text(const decision_question & question, std::vector<size_t> * slot_ends = nullptr) const { // server_decision_context::d1_typed_text
+        auto user = [&](const json & val) {
+            return d1_break(py_text(val));
+        };
+        if (slot_ends != nullptr) {
+            slot_ends->clear();
+        }
+
+        rendered_prompt out;
+        if (question.type == QUESTION_NUMBER) {
+            const std::string low  = string_format("%g", question.low);
+            const std::string high = string_format("%g", question.high);
+            const std::string step = string_format("%g", (question.high - question.low) / (question.n_values - 1));
+            std::vector<llama_tokens> groups;
+            out.append_template("\n\nEstimate from " + low + " to " + high);
+            if (!question.unit.is_null()) {
+                out.append_template(" ");
+                out.append_input(user(question.unit));
+            }
+            if (d1_number_groups(question, groups)) {
+                out.append_template(", in steps of " + step + ". Reply with the number only." + D1_ASSISTANT + d1_lead);
+                return out;
+            }
+            std::vector<std::string> codes;
+            d1_labels(grid_question(question), codes, groups);
+            out.append_template(" on " + std::to_string(question.n_values) + " equally spaced values, step " + step + ": " +
+                codes.front() + " is " + low + ", " + codes.back() + " is " + high + ". Reply with the code only." + D1_ASSISTANT + d1_lead);
+            return out;
+        }
+
+        if (question.type == QUESTION_BOX || question.type == QUESTION_BOXES) {
+            if (d1_edge_groups.empty()) {
+                throw std::invalid_argument("this model does not support box questions");
+            }
+            // Box questions always require 1 image; this build has no libmtmd.
+            check_box_media({ question });
+            return out;
+        }
+
+        // question.multiple
+        out.append_template("\n\nOptions:\n");
+        std::vector<std::string> names;
+        for (size_t i = 0; i < question.options.size(); i++) {
+            const auto & opt = question.options[i];
+            const std::string name = user(json(opt.key).dump_safe());
+            if (i > 0) {
+                out.append_template("\n");
+            }
+            out.append_input(name);
+            out.append_template(": ");
+            // python: the description, or the name if it is empty
+            out.append_input(user(is_truthy(opt.description) ? opt.description : json(opt.key)));
+            names.push_back(name);
+        }
+        out.append_template("\n\nReply with yes or no for each option." + D1_ASSISTANT + d1_lead);
+        for (size_t i = 0; i < names.size(); i++) {
+            if (i > 0) {
+                out.append_template("\n");
+            }
+            out.append_input(names[i]);
+            out.append_template(":");
+            if (slot_ends != nullptr) {
+                slot_ends->push_back(out.text.size());
+            }
+        }
+        return out;
+    }
+
+    void d1_readout(const decision_question & question, std::vector<llama_tokens> & groups, std::vector<int32_t> & offsets) const { // server_decision_context::d1_readout
+        std::vector<std::string> texts;
+        groups.clear();
+        offsets.clear();
+        if (question.type == QUESTION_NUMBER) {
+            if (!d1_number_groups(question, groups)) {
+                d1_labels(grid_question(question), texts, groups);
+            }
+            offsets.assign(groups.size(), 0);
+            return;
+        }
+        if (!is_typed(question)) {
+            d1_labels(question, texts, groups);
+            offsets.assign(groups.size(), 0);
+            return;
+        }
+
+        // the other typed answers are read at the colon of each slot, after the assistant header
+        std::vector<size_t> slot_ends;
+        const rendered_prompt typed = d1_typed_text(question, &slot_ends);
+        const size_t pos_tail = typed.text.rfind(D1_ASSISTANT);
+        const std::string tail = typed.text.substr(pos_tail);
+        const llama_tokens toks = tokenize_prompt(typed, pos_tail, typed.text.size());
+        std::vector<size_t> ends; // the end of each token in tail
+        std::string pieces;
+        for (const llama_token tok : toks) {
+            pieces += common_token_to_piece(vocab, tok, true);
+            ends.push_back(pieces.size());
+        }
+        if (pieces != tail) {
+            throw std::runtime_error("unexpected tokens of the decision prompt");
+        }
+
+        std::vector<llama_tokens> yes_no_groups;
+        d1_labels(yes_no(), texts, yes_no_groups);
+        for (size_t i = 0; i < slot_ends.size(); i++) {
+            // the token of the colon, the rest of it is whitespace
+            const size_t pos = slot_ends[i] - pos_tail;
+            const size_t j = std::upper_bound(ends.begin(), ends.end(), pos - 1) - ends.begin();
+            if (j >= toks.size() || tail[pos - 1] != ':' || tail.find_first_not_of(" \t\n", pos) < ends[j]) {
+                throw std::runtime_error("unexpected tokens of the decision prompt");
+            }
+            groups.insert(groups.end(), yes_no_groups.begin(), yes_no_groups.end());
+            offsets.insert(offsets.end(), yes_no_groups.size(), (int32_t) j - (int32_t) (toks.size() - 1));
         }
     }
 
@@ -1522,6 +2092,19 @@ struct Engine::Impl {
             const std::vector<decision_question> & questions,
             const decision_question & question,
             size_t variant) const {
+        // lfm3-d1: the template writes the prompt up to the instructions of a typed question, the rest is written here
+        if (is_lfm3_d1() && is_typed(question)) {
+            decision_question noul = yes_no();
+            noul.instructions = question.instructions;
+            rendered_prompt head = render(state, questions, noul, variant);
+            if (!string_ends_with(head.text, d1_noul_tail)) {
+                throw std::runtime_error("unexpected layout of the decision prompt");
+            }
+            head.truncate(head.text.size() - d1_noul_tail.size());
+            head.append(d1_typed_text(question));
+            return head;
+        }
+
         // the template is given raw JSON values, it serializes the ones that are not strings
         // h2o-lightning: the template is given texts
         json inp = type == COMMON_DECISION_TYPE_H2O_LIGHTNING ? render_h2o(state, question) : json{
@@ -1563,6 +2146,18 @@ struct Engine::Impl {
 
         // spoken questions are refused in parse_questions, so upstream's is_spoken branches never apply here
         if (is_lfm3_d1()) {
+            // the d1 prompt writes the values of a question with python str()
+            if (!inp["instructions"].is_string()) {
+                inp["instructions"] = py_text(inp["instructions"]);
+            }
+            for (auto & opt : inp["options"]) {
+                const json & desc = opt["description"];
+                // a choice option without a description is written with its key
+                const bool keep = desc.is_string() || desc.is_null() || (question.type == QUESTION_CHOICE && !is_truthy(desc));
+                if (!keep) {
+                    opt["description"] = py_text(desc);
+                }
+            }
             inp = escape_json(inp, [this](const std::string & text) { return d1_break(text); });
         }
 
@@ -1605,10 +2200,11 @@ struct Engine::Impl {
             // lev reads the ratings of a noul question at its first labels, not at the digits
             task.labels.assign(labels.begin(), labels.begin() + n_outputs(question));
         }
+        // lfm3-d1: the position of each output from the last token
+        std::vector<int32_t> offsets;
         if (type == COMMON_DECISION_TYPE_LFM2_D1 || is_lfm3_d1()) {
-            std::vector<std::string>  texts;
             std::vector<llama_tokens> groups;
-            d1_labels(question, texts, groups);
+            d1_readout(question, groups, offsets);
             for (const auto & group : groups) {
                 task.labels.insert(task.labels.end(), group.begin(), group.end());
                 task.label_groups.push_back(group.size());
@@ -1632,6 +2228,12 @@ struct Engine::Impl {
             task.pointer = tokens.size() - 1;
         }
         task.tokens = std::move(tokens);
+        if (is_lfm3_d1()) {
+            for (const int32_t offset : offsets) {
+                task.label_pos.push_back((int32_t) task.tokens.size() - 1 + offset);
+            }
+            check_box_media({ question });
+        }
         return task;
     }
 
@@ -1843,18 +2445,57 @@ struct Engine::Impl {
         return task;
     }
 
-    // lfm3-d1: max questions per prompt, 0 if each question has its own prompt
-    size_t set_size(const std::vector<decision_question> & questions) const { // server_decision_context::set_size
+    // lfm3-d1: the end of each set of questions packed in one prompt, empty if each question has its own prompt
+    std::vector<size_t> split_sets(
+            const std::vector<decision_question> & questions,
+            const decision_params & params,
+            const std::vector<size_t> & n_tokens = {},
+            size_t n_ubatch = 0) const { // server_decision_context::split_sets
         if (!is_lfm3_d1()) {
-            return 0;
+            return {};
         }
-        // TODO: pack spoken questions
-        for (const auto & question : questions) {
-            if (is_spoken(question.instructions)) {
-                return 0;
+        // the logits of a prompt are kept for at most COMMON_DECISION_LFM3_D1_MAX_OUTPUTS positions
+        auto n_max_positions = [&](size_t set_size) {
+            size_t n_max = 0;
+            for (size_t i = 0; i < questions.size(); i += set_size) {
+                size_t n = 0;
+                for (size_t j = i; j < std::min(questions.size(), i + set_size); j++) {
+                    n += n_positions(questions[j]);
+                }
+                n_max = std::max(n_max, n);
             }
+            return n_max;
+        };
+        auto fits_ubatch = [&](size_t set_size) {
+            for (size_t i = 0; i < questions.size() && !n_tokens.empty(); i += set_size) {
+                size_t n = n_tokens[0];
+                for (size_t j = i; j < std::min(questions.size(), i + set_size); j++) {
+                    n += n_tokens[j + 1];
+                }
+                if (n > n_ubatch) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        // the largest set size that fits, so that the answers are the ones of the reference with this set size
+        size_t set_size = params.set_size > 0 ? params.set_size : COMMON_DECISION_LFM3_D1_SET_SIZE;
+        while (set_size > 1 && n_max_positions(set_size) > COMMON_DECISION_LFM3_D1_MAX_OUTPUTS) {
+            if (params.set_size > 0) {
+                throw std::invalid_argument(string_format("the questions of a set are read at more than %d positions, use a smaller \"set_size\"", COMMON_DECISION_LFM3_D1_MAX_OUTPUTS));
+            }
+            set_size--;
         }
-        return COMMON_DECISION_LFM3_D1_SET_SIZE;
+        while (params.set_size == 0 && set_size > 1 && !fits_ubatch(set_size)) {
+            set_size--;
+        }
+
+        std::vector<size_t> ends;
+        for (size_t i = set_size; i < questions.size(); i += set_size) {
+            ends.push_back(i);
+        }
+        ends.push_back(questions.size());
+        return ends;
     }
 
     // server_decision_context::fill_task_set without files (no media markers
@@ -1866,10 +2507,6 @@ struct Engine::Impl {
             throw std::runtime_error("no decision question to pack");
         }
 
-        // lfm3-d1 packs the questions of a state as d1 attention.py pack_set does
-        static const std::string D1_HEAD   = "<|startoftext|><|im_start|>user\n";
-        static const std::string D1_HEADER = "QUESTION:\n";
-
         auto suffix = [&](const decision_question & question) {
             const rendered_prompt lone = render(json(), questions, question, 0);
             if (!string_starts_with(lone.text, D1_HEAD)) {
@@ -1880,13 +2517,19 @@ struct Engine::Impl {
 
         // the first question is its lone prompt
         decision_task task = fill_task(state, questions, questions[0], 0);
-        const size_t n_first = tokenize_pieces(suffix(questions[0])).size();
+        const llama_tokens first = tokenize_pieces(suffix(questions[0]));
+        // the group of the first question must be the end of its prompt, the tokenizer must not merge across it
+        const size_t n_first = first.size();
         if (n_first >= task.tokens.size()) {
             throw std::runtime_error("unexpected layout of the decision prompt");
         }
+        for (size_t i = 0; i < n_first; i++) {
+            if (task.tokens[task.tokens.size() - n_first + i] != first[i]) {
+                throw std::runtime_error("unexpected layout of the decision prompt");
+            }
+        }
         task.attn_scope.assign(task.tokens.size(), 0);
         std::fill(task.attn_scope.end() - n_first, task.attn_scope.end(), 1);
-        task.label_pos.assign(task.label_groups.size(), task.tokens.size() - 1);
 
         for (size_t k = 1; k < questions.size(); k++) {
             std::vector<llama_cpp_ex::prompt_piece> pieces;
@@ -1897,18 +2540,19 @@ struct Engine::Impl {
             pieces.insert(pieces.end(), tail.begin(), tail.end());
             for (const llama_token token : tokenize_pieces(pieces)) {
                 task.tokens.push_back(token);
-                task.attn_scope.push_back(k + 1);
             }
+            task.attn_scope.resize(task.tokens.size(), k + 1);
 
-            std::vector<std::string>  texts;
             std::vector<llama_tokens> groups;
-            d1_labels(questions[k], texts, groups);
-            for (const auto & group : groups) {
-                task.labels.insert(task.labels.end(), group.begin(), group.end());
-                task.label_groups.push_back(group.size());
-                task.label_pos.push_back(task.tokens.size() - 1);
+            std::vector<int32_t>      offsets;
+            d1_readout(questions[k], groups, offsets);
+            for (size_t i = 0; i < groups.size(); i++) {
+                task.labels.insert(task.labels.end(), groups[i].begin(), groups[i].end());
+                task.label_groups.push_back(groups[i].size());
+                task.label_pos.push_back((int32_t) task.tokens.size() - 1 + offsets[i]);
             }
         }
+        check_box_media(questions);
         return task;
     }
 
@@ -1966,6 +2610,9 @@ struct Engine::Impl {
                     case QUESTION_NOUL:   span_type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
                     case QUESTION_CHOICE: span_type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
                     case QUESTION_SCORE:  span_type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
+                    case QUESTION_NUMBER:
+                    case QUESTION_BOX:
+                    case QUESTION_BOXES:  throw invalid;
                 }
             } else if (prompt.starts_with(begin, end, CLEF_MARK_OPTION)) {
                 begin += CLEF_MARK_OPTION.size();
@@ -1993,6 +2640,10 @@ struct Engine::Impl {
         }
         if (i_question != questions.size() || n_scores != n_options) {
             throw invalid;
+        }
+        if (n_spans_max > 0 && task.span_types.size() > n_spans_max) {
+            throw std::invalid_argument(string_format("too many questions and options (%zu), the maximum is %u",
+                task.span_types.size(), n_spans_max));
         }
         return task;
     }
@@ -2025,10 +2676,73 @@ struct Engine::Impl {
     // server_decision_context::format_answer with has_media == false, so
     // lfm2-d1-omni keeps its calibrated temperatures (upstream uses 1.0 for
     // media) and a model's "image" temperature is never used
-    json format_answer(const decision_question & question, const std::vector<std::vector<float>> & scores) const { // server_decision_context::format_answer
+    json format_answer(
+            const decision_question & question,
+            const std::vector<std::vector<float>> & scores,
+            const decision_params & params = {}) const { // server_decision_context::format_answer
         const size_t n = n_outputs(question);
         if (scores.size() != n_variants(question)) {
             throw std::runtime_error("decision result does not match the number of variants");
+        }
+
+        // lfm3-d1: a typed answer is read without temperature, then through its calibration table (d1 api.py)
+        if (is_typed(question)) {
+            const auto & s = scores[0];
+            if (s.size() != n) {
+                throw std::runtime_error("decision result does not match the number of options");
+            }
+            if (std::any_of(s.begin(), s.end(), [](float v) { return std::isnan(v) || v == INFINITY; })) {
+                throw std::runtime_error("the model could not evaluate the decision");
+            }
+            auto get_table = [&](const std::string & name) {
+                const auto it = calibration.find(name);
+                return it == calibration.end() ? std::vector<std::pair<double, double>>() : it->second;
+            };
+
+            if (question.multiple) {
+                const auto table = get_table("multiple");
+                json choices       = json::array();
+                json probabilities = json::object();
+                for (size_t i = 0; i < question.options.size(); i++) {
+                    const double p = decision_through(table, 1.0 / (1.0 + std::exp((double) s[2 * i + 1] - s[2 * i])));
+                    if (p >= 0.5) {
+                        choices.push_back(question.options[i].key);
+                    }
+                    probabilities[question.options[i].key] = p;
+                }
+                return json{
+                    {"type",          "choice"},
+                    {"choices",       choices},
+                    {"probabilities", probabilities},
+                };
+            }
+
+            // QUESTION_NUMBER: the quantiles are read at the levels the table gives (d1 grid.py)
+            auto table = get_table("estimate");
+            for (auto & knot : table) {
+                std::swap(knot.first, knot.second);
+            }
+            const std::vector<double> probs  = decision_softmax(s.data(), n);
+            const std::vector<double> values = decision_grid(question);
+            const double levels[3] = { decision_through(table, 0.1), decision_through(table, 0.5), decision_through(table, 0.9) };
+            double quantiles[3] = { values.back(), values.back(), values.back() };
+            bool   is_set[3]    = { false, false, false };
+            double mass = 0.0;
+            for (size_t i = 0; i < n; i++) {
+                mass += probs[i];
+                for (size_t k = 0; k < 3; k++) {
+                    if (!is_set[k] && mass >= levels[k]) {
+                        quantiles[k] = values[i];
+                        is_set[k]    = true;
+                    }
+                }
+            }
+            return json{
+                {"type",     "number"},
+                {"number",   quantiles[1]},
+                {"interval", json::array({quantiles[0], quantiles[2]})},
+                {"unit",     question.unit},
+            };
         }
 
         // softmax over the outputs of each variant, then the average of the variants
@@ -2087,10 +2801,25 @@ struct Engine::Impl {
         }
 
         if (question.type == QUESTION_CHOICE) {
-            const size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
+            size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
+            // lfm3-d1: the "I don't know" option if the best other option has less than abstain_below of their mass (d1 api.py choice_index)
+            const int abstain = params.abstain_below > 0.0 ? abstain_option(question, py_text) : -1;
+            if (abstain >= 0) {
+                double total = 0.0;
+                double p_max = 0.0;
+                for (size_t i = 0; i < n; i++) {
+                    if ((int) i != abstain) {
+                        total += probs[i];
+                        p_max  = std::max(p_max, probs[i]);
+                    }
+                }
+                if (total <= 0.0 || p_max < params.abstain_below * total) {
+                    best = abstain;
+                }
+            }
             answer["choice"]        = question.options[best].key;
             answer["probabilities"] = probabilities;
-            answer["confidence"]    = get_confidence(question.type, probs);
+            answer["confidence"]    = abstain >= 0 ? probs[best] : get_confidence(question.type, probs);
         } else {
             double expected = 0.0;
             json legend = json::object();
@@ -2099,8 +2828,8 @@ struct Engine::Impl {
                 const json & description = question.options[i].description;
                 legend[question.options[i].key] = canonical_legend && !description.is_string() ? json(sort_keys(description).dump()) : description;
             }
-            // lfm3-d1: the median level, the first whose cumulative probability reaches one half (d1 api.py)
-            if (is_lfm3_d1()) {
+            // lfm3-d1: by default the median level, the first whose cumulative probability reaches one half (d1 api.py score_level)
+            if (is_lfm3_d1() && params.score_readout == "median") {
                 double mass = 0.0;
                 size_t level = n - 1;
                 for (size_t i = 0; i < n && mass < 0.5; i++) {
@@ -2108,6 +2837,8 @@ struct Engine::Impl {
                     level = i;
                 }
                 expected = (double) level;
+            } else if (is_lfm3_d1() && params.score_readout == "argmax") {
+                expected = (double) (std::max_element(probs.begin(), probs.end()) - probs.begin());
             }
             answer["score"]         = expected;
             answer["legend"]        = legend;
@@ -2128,7 +2859,10 @@ struct Engine::Impl {
         switch (qtype) {
             case QUESTION_CHOICE: return confidence_choice(probs);
             case QUESTION_SCORE:  return confidence_score(probs);
-            case QUESTION_NOUL:   break;
+            case QUESTION_NOUL:
+            case QUESTION_NUMBER:
+            case QUESTION_BOX:
+            case QUESTION_BOXES:  break;
         }
         throw std::runtime_error("no confidence for this question type");
     }
@@ -2156,6 +2890,10 @@ struct Engine::Impl {
         if (type == COMMON_DECISION_TYPE_LAYA || is_joint() || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI) {
             return 0;
         }
+        if (!task.label_pos.empty()) {
+            // Only the explicit label_pos positions are read (not every token after the first one).
+            return (int32_t) task.tokens.size();
+        }
         if (!task.labels.empty()) {
             return (int32_t) task.tokens.size() - 1;
         }
@@ -2163,11 +2901,17 @@ struct Engine::Impl {
     }
 
     // The position from which the prompt must be in the last batch: the first
-    // output, or the whole prompt over a non-causal context (laya,
-    // lfm2-d1-omni, vllm-d3, lfm3-d1), whose tokens only attend within their batch
-    // (server_slot::can_split).
+    // output, or the whole prompt over a non-causal or memoryless context
+    // (laya, lfm2-d1-omni, vllm-d3, lfm3-d1), whose tokens only attend within
+    // their batch (server_slot::can_split).
     int32_t first_batched(const decision_task & task) const {
-        return llama_get_causal_attn(ctx) ? first_output(task) : 0;
+        if (llama_get_memory(ctx) == nullptr || !llama_get_causal_attn(ctx)) {
+            return 0;
+        }
+        if (!task.label_pos.empty()) {
+            return task.label_pos.front();
+        }
+        return first_output(task);
     }
 
     void check_fits(const decision_task & task) const {
@@ -2463,19 +3207,32 @@ struct Engine::Impl {
             throw std::invalid_argument("the request must be a JSON object");
         }
 
+        const auto params    = parse_params(body);
         const auto questions = parse_questions(body);
-        const size_t set_size = this->set_size(questions);
+        auto set_ends        = split_sets(questions, params);
         const json state     = prepare_state(parse_state(body));
 
         // one task per variant of each question, or one task for all the questions, or per packed set
-        const bool is_packed = is_joint() || set_size > 0;
+        const bool is_packed = is_joint() || !set_ends.empty();
         std::vector<decision_task> tasks;
         if (is_joint()) {
             tasks.push_back(fill_task_joint(state, questions));
-        } else if (set_size > 0) {
-            for (size_t i = 0; i < questions.size(); i += set_size) {
-                const std::vector<decision_question> set(questions.begin() + i, questions.begin() + std::min(questions.size(), i + set_size));
-                tasks.push_back(fill_task_set(state, set));
+        } else if (!set_ends.empty()) {
+            auto fill_sets = [&]() {
+                tasks.clear();
+                for (size_t i = 0; i < set_ends.size(); i++) {
+                    const std::vector<decision_question> set(
+                        questions.begin() + (i == 0 ? 0 : set_ends[i - 1]),
+                        questions.begin() + set_ends[i]);
+                    tasks.push_back(fill_task_set(state, set));
+                }
+            };
+            fill_sets();
+            // the sizes are only known once tokenized, use smaller sets if one does not fit in a ubatch
+            const auto set_ends_fit = split_sets(questions, params, decision_set_tokens(tasks), llama_n_ubatch(ctx));
+            if (set_ends_fit != set_ends) {
+                set_ends = set_ends_fit;
+                fill_sets();
             }
         } else {
             for (const auto & question : questions) {
@@ -2500,11 +3257,12 @@ struct Engine::Impl {
             if (is_packed) {
                 // a result has the scores of the questions of its task, in order
                 const auto & all = results.at(i_result);
-                if (i_score + question.options.size() > all.size()) {
+                const size_t n_scores = n_outputs(question);
+                if (i_score + n_scores > all.size()) {
                     throw std::runtime_error("decision result does not match the number of options");
                 }
-                scores.emplace_back(all.begin() + i_score, all.begin() + i_score + question.options.size());
-                i_score += question.options.size();
+                scores.emplace_back(all.begin() + i_score, all.begin() + i_score + n_scores);
+                i_score += n_scores;
                 if (i_score == all.size()) {
                     i_result++;
                     i_score = 0;
@@ -2513,7 +3271,7 @@ struct Engine::Impl {
             for (size_t variant = 0; !is_packed && variant < n_variants(question); variant++) {
                 scores.push_back(results[i_result++]);
             }
-            answers[question.id] = format_answer(question, scores);
+            answers[question.id] = format_answer(question, scores, params);
         }
 
         return json{

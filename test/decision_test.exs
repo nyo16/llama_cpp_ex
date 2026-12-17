@@ -125,6 +125,21 @@ defmodule LlamaCppEx.DecisionTest do
                Decision.decide(decision, @state,
                  q: [type: :score, instructions: "x", criteria: ["one"]]
                )
+
+      assert {:error, "\"score_readout\" is only supported by lfm3-d1 and lfm3-d1-omni"} =
+               Decision.decide(decision, @state, [angry: @questions[:angry]],
+                 score_readout: :mean
+               )
+
+      assert {:error,
+              "questions.q: \"multiple\" is only supported for a choice question of lfm3-d1 and lfm3-d1-omni"} =
+               Decision.decide(decision, @state,
+                 q: [type: :choice, multiple: true, instructions: "x", criteria: [a: nil]]
+               )
+
+      assert_raise ArgumentError, ~r/unknown option/, fn ->
+        Decision.decide(decision, @state, [angry: @questions[:angry]], bogus: true)
+      end
     end
 
     test "#{kind}: rejects image input, which this build cannot read", ctx do
