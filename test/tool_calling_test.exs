@@ -202,20 +202,30 @@ defmodule LlamaCppEx.ToolCallingTest do
     end
   end
 
-  test "a streamed reply's reasoning arrives as reasoning deltas", %{model: model} do
+  # Compared with the blocking completion rather than with an expected answer:
+  # where greedy decoding stops reasoning differs by backend (on Metal this
+  # prompt answers within 30 tokens, on the CI CPU it reasons past 300).
+  test "a streamed reply splits as the blocking completion does", %{model: model} do
     ask = [%{role: "user", content: "What is 2 + 2? Answer briefly."}]
+    opts = [max_tokens: 300, temp: 0.0]
 
-    deltas =
+    {:ok, completion} = LlamaCppEx.chat_completion(model, ask, opts)
+    [%{message: message, finish_reason: finish}] = completion.choices
+
+    choices =
       model
-      |> LlamaCppEx.stream_chat_completion(ask, max_tokens: 300, temp: 0.0)
-      |> Enum.map(fn %ChatCompletionChunk{choices: [choice]} -> choice.delta end)
+      |> LlamaCppEx.stream_chat_completion(ask, opts)
+      |> Enum.map(fn %ChatCompletionChunk{choices: [choice]} -> choice end)
 
-    reasoning = Enum.map_join(deltas, &(&1[:reasoning_content] || ""))
-    content = Enum.map_join(deltas, &(&1[:content] || ""))
+    reasoning = Enum.map_join(choices, &(&1.delta[:reasoning_content] || ""))
+    content = Enum.map_join(choices, &(&1.delta[:content] || ""))
 
     assert reasoning =~ ~r/\S/
-    assert content =~ ~r/\S/
-    refute content =~ "</think>"
+    refute reasoning =~ "think>"
+    refute content =~ "think>"
+    assert reasoning == message.reasoning_content
+    assert content == message.content
+    assert List.last(choices).finish_reason == finish
   end
 
   test ":json_schema constrains the answer after the reasoning", %{model: model} do
