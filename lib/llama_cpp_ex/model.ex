@@ -236,15 +236,25 @@ defmodule LlamaCppEx.Model do
 
   @doc """
   Returns the output-side embedding width: the length of the vectors
-  `LlamaCppEx.embed/3` returns, and the row width an MTP draft head consumes.
+  `LlamaCppEx.embed/3` returns.
 
   Usually equal to `n_embd/1`, but not always: embeddinggemma-2 projects its
-  512-wide hidden state to 768-wide embeddings, and `gemma4-assistant` has a
-  small `n_embd` with the target's hidden width here. `LlamaCppEx.MTP` matches
-  it across the target and a separate drafter GGUF.
+  512-wide hidden state to 768-wide embeddings.
   """
   @spec n_embd_out(t()) :: integer()
   def n_embd_out(%__MODULE__{ref: ref}), do: LlamaCppEx.NIF.model_n_embd_out(ref)
+
+  @doc """
+  Returns the row width of the hidden state an MTP draft head consumes.
+
+  Equal to `n_embd_out/1` unless the head reads a wider residual than the
+  embedding output (qwen4exp and deepseek4 read their hyper-connection
+  residual); `gemma4-assistant` has a small `n_embd` with the target's width
+  here. `LlamaCppEx.MTP` matches it across the target and a separate drafter
+  GGUF.
+  """
+  @spec n_embd_nextn(t()) :: integer()
+  def n_embd_nextn(%__MODULE__{ref: ref}), do: LlamaCppEx.NIF.model_n_embd_nextn(ref)
 
   @doc """
   Returns the number of MTP / "next-N" prediction layers in the checkpoint, or

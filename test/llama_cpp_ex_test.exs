@@ -453,7 +453,9 @@ defmodule LlamaCppExTest do
       assert choice.index == 0
       assert choice.message.role == "assistant"
       assert is_binary(choice.message.content)
-      assert byte_size(choice.message.content) > 0
+      # A thinking template spends 16 tokens on reasoning, which the template's
+      # parser puts in reasoning_content.
+      assert byte_size(choice.message.content <> (choice.message.reasoning_content || "")) > 0
       assert choice.finish_reason in ["stop", "length"]
 
       assert completion.usage.prompt_tokens > 0
@@ -494,12 +496,12 @@ defmodule LlamaCppExTest do
       last_choice = hd(last.choices)
       assert last_choice.finish_reason in ["stop", "length"]
 
-      # Middle chunks have content deltas
+      # Middle chunks have content or reasoning deltas
       middle = Enum.slice(chunks, 1..-2//1)
 
       for chunk <- middle do
         choice = hd(chunk.choices)
-        assert is_binary(choice.delta.content)
+        assert is_binary(choice.delta[:content] || choice.delta[:reasoning_content])
         assert choice.finish_reason == nil
       end
     end

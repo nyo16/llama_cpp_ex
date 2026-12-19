@@ -41,7 +41,6 @@ defmodule LlamaCppEx do
     Options,
     Sampler,
     Server,
-    Thinking,
     Tokenizer,
     UTF8Stream
   }
@@ -88,8 +87,8 @@ defmodule LlamaCppEx do
   # A request cannot resize a running server's KV cache, so the honest answer is
   # to reject those keys here, naming this function.
   #
-  # `:json_schema` stays: resolve_grammar_opts/1 turns it into `:grammar` before
-  # anything is forwarded, so the server never sees the key.
+  # `:json_schema` stays: the chat completions hand it to the chat template, so
+  # the server never sees the key.
   @server_opt_keys Enum.uniq(
                      [:max_tokens, :timeout, :json_schema] ++
                        @chat_opt_keys ++ @tool_opt_keys ++ Server.request_option_keys()
@@ -382,14 +381,19 @@ defmodule LlamaCppEx do
     }
   end
 
-  defp split_chat_opts(opts), do: Keyword.split(opts, @chat_opt_keys ++ @tool_opt_keys)
+  defp split_chat_opts(opts), do: Keyword.split(opts, @chat_opt_keys)
+
+  # The chat completions also hand the tools and `:json_schema` to the template.
+  defp split_completion_opts(opts),
+    do: Keyword.split(opts, @chat_opt_keys ++ @tool_opt_keys ++ [:json_schema])
 
   # A tool-call grammar comes from the chat template; a caller's own grammar
   # would replace it, so the two together are a programmer error, as in
   # llama-server ("Cannot use custom grammar constraints with tools").
   defp check_tool_grammar!(chat_opts, gen_opts) do
     if Chat.tool_grammar?(chat_opts) and
-         Enum.any?(@grammar_opt_keys, &Keyword.has_key?(gen_opts, &1)) do
+         (Keyword.has_key?(chat_opts, :json_schema) or
+            Enum.any?(@grammar_opt_keys, &Keyword.has_key?(gen_opts, &1))) do
       raise ArgumentError,
             "cannot use :grammar or :json_schema together with :tools; the chat template " <>
               "supplies the tool-call grammar (pass tool_choice: :none to use your own)"
@@ -529,14 +533,26 @@ defmodule LlamaCppEx do
     * `:parallel_tool_calls` - Allow several calls in one reply. Defaults to
       `false`.
 
+  The reply is parsed by the chat template's own parser, as llama-server parses
+  it: the model's reasoning goes to `reasoning_content` and the answer to
+  `content`, whatever the template's reasoning markup is (`<think>` tags, Muse
+  Glimmer's `to=self` messages, gpt-oss channels). A reply that the token limit
+  cut off inside its reasoning has that reasoning, `content: ""` and
+  `finish_reason: "length"`.
+
   With tools, a reply that calls one has `finish_reason: "tool_calls"` and its
   message carries `tool_calls: [%{id: "call_…", type: "function", function:
   %{name: name, arguments: json_text}}]`, with `content: nil` when the model
   wrote nothing else. Answer each call with a message `%{role: "tool",
   tool_call_id: id, content: result}`, after the assistant message that made
-  it, and call again. `reasoning_content` is split out by the template's own
-  parser, whatever `:enable_thinking` says. `:grammar` and `:json_schema`
-  cannot be combined with tools (`ArgumentError`) unless `tool_choice: :none`.
+  it, and call again. `:grammar` and `:json_schema` cannot be combined with
+  tools (`ArgumentError`) unless `tool_choice: :none`.
+
+  `:json_schema` goes to the chat template, whose grammar constrains the final
+  message and leaves the reasoning before it free, as llama-server's
+  `response_format` does. A template that has no grammar for it gets the
+  schema's grammar from the first generated token. `:grammar` always applies
+  from the first token.
 
   ## Examples
 
@@ -577,13 +593,13 @@ defmodule LlamaCppEx do
     {chat_opts, gen_opts} =
       opts
       |> Options.validate!(@completion_opt_keys, "LlamaCppEx.chat_completion/3")
-      |> split_chat_opts()
+      |> split_completion_opts()
 
     check_tool_grammar!(chat_opts, gen_opts)
 
-    with {:ok, gen_opts} <- resolve_grammar_opts(gen_opts),
+    with {:ok, schema_grammar} <- schema_grammar(chat_opts, gen_opts),
          {:ok, prep} <- Chat.prepare(model, messages, chat_opts),
-         cfg = gen_config(gen_opts ++ prep.sampler_opts, :blocking),
+         cfg = gen_config(gen_opts ++ completion_grammar(prep, schema_grammar), :blocking),
          {:ok, ctx, sampler} <- create_gen_resources(model, prep.tokens, cfg) do
       {ref, gen_pid, cancel} = spawn_generator(ctx, sampler, prep.tokens, cfg.max_tokens)
       outcome = collect_completion_tokens(ref, cfg.timeout, prep.session)
@@ -594,7 +610,7 @@ defmodule LlamaCppEx do
       stop_generator(ref, gen_pid, cancel)
 
       with {:ok, reply} <- outcome,
-           {:ok, message, finish} <- completion_message(reply, prep.session, chat_opts) do
+           {:ok, message, finish} <- completion_message(reply, prep.session) do
         {:ok,
          build_chat_completion(
            Model.desc(model),
@@ -611,22 +627,25 @@ defmodule LlamaCppEx do
     {chat_opts, gen_opts} =
       opts
       |> Options.validate!(@server_opt_keys, "LlamaCppEx.chat_completion/3")
-      |> split_chat_opts()
+      |> split_completion_opts()
 
     check_tool_grammar!(chat_opts, gen_opts)
 
-    with {:ok, gen_opts} <- resolve_grammar_opts(gen_opts),
+    with {:ok, schema_grammar} <- schema_grammar(chat_opts, gen_opts),
          {:ok, model} <- Server.fetch_model(server),
          {:ok, prep} <- Chat.prepare(model, messages, chat_opts),
          {:ok, result} <-
-           Server.complete_tokens(server, prep.tokens, gen_opts ++ prep.sampler_opts),
+           Server.complete_tokens(
+             server,
+             prep.tokens,
+             gen_opts ++ completion_grammar(prep, schema_grammar)
+           ),
          reply = %{
-           texts: [result.text],
            finish: finish_reason(result.finish_reason),
            count: result.completion_tokens
          },
          reply = feed_session(prep.session, result.token_ids, reply),
-         {:ok, message, finish} <- completion_message(reply, prep.session, chat_opts) do
+         {:ok, message, finish} <- completion_message(reply, prep.session) do
       {:ok,
        build_chat_completion(Model.desc(model), length(prep.tokens), message, finish, reply.count)}
     end
@@ -634,8 +653,6 @@ defmodule LlamaCppEx do
 
   # The server generates without knowing the template's stop strings; the
   # session finds them in the finished reply and cuts it there.
-  defp feed_session(nil, _token_ids, reply), do: reply
-
   defp feed_session(session, token_ids, reply) do
     case Chat.append(session, token_ids) do
       :ok -> reply
@@ -643,31 +660,16 @@ defmodule LlamaCppEx do
     end
   end
 
-  # The assistant message of a finished reply. Without tools it is the raw text,
-  # with `<think>` split out when `:enable_thinking` is set; with tools, the
-  # template's parser splits content, reasoning and tool calls.
-  defp completion_message(reply, nil, chat_opts) do
-    raw_text = Enum.join(reply.texts)
-
-    {reasoning_content, content} =
-      if Keyword.get(chat_opts, :enable_thinking, false) do
-        {rc, c} = Thinking.parse(raw_text)
-        {if(rc == "", do: nil, else: rc), c}
-      else
-        {nil, raw_text}
-      end
-
-    {:ok, %{role: "assistant", content: content, reasoning_content: reasoning_content},
-     reply.finish}
-  end
-
-  defp completion_message(reply, session, _chat_opts) do
-    with {:ok, _diffs, parsed} <- Chat.parse(session, true) do
-      {:ok, tool_message(parsed), tool_finish_reason(reply.finish, parsed)}
+  # The assistant message of a finished reply: the template's parser splits
+  # content, reasoning and tool calls. A reply the token limit cut off is parsed
+  # as partial, so one that stopped inside its reasoning is that reasoning.
+  defp completion_message(reply, session) do
+    with {:ok, _diffs, parsed} <- Chat.parse(session, reply.finish != "length") do
+      {:ok, assistant_message(parsed), tool_finish_reason(reply.finish, parsed)}
     end
   end
 
-  defp tool_message(%{tool_calls: []} = parsed) do
+  defp assistant_message(%{tool_calls: []} = parsed) do
     %{
       role: "assistant",
       content: parsed.content,
@@ -675,7 +677,7 @@ defmodule LlamaCppEx do
     }
   end
 
-  defp tool_message(parsed) do
+  defp assistant_message(parsed) do
     %{
       role: "assistant",
       content: nil_if_empty(parsed.content),
@@ -710,13 +712,14 @@ defmodule LlamaCppEx do
   Returns a lazy stream of OpenAI-compatible chat completion chunks.
 
   Each element is a `%ChatCompletionChunk{}` struct. The first chunk contains
-  `delta: %{role: "assistant", content: ""}`. Subsequent chunks contain
-  `delta: %{content: "token_text"}`. The final chunk contains the `finish_reason`.
+  `delta: %{role: "assistant", content: ""}`. The final chunk contains the
+  `finish_reason`.
 
   All chunks share the same `id` and `created` timestamp.
 
-  With `:tools`, deltas come from the template's parser instead: `%{content: _}`,
-  `%{reasoning_content: _}`, and `%{tool_calls: [%{index: i, id: id, type:
+  The deltas in between come from the chat template's parser, as in
+  `chat_completion/3`: `%{content: _}`, `%{reasoning_content: _}`, and with
+  `:tools`, `%{tool_calls: [%{index: i, id: id, type:
   "function", function: %{name: name, arguments: ""}}]}` when a call starts,
   then `%{tool_calls: [%{index: i, function: %{arguments: fragment}}]}` as its
   arguments arrive, as OpenAI streams them. A reply that called a tool ends with
@@ -759,13 +762,16 @@ defmodule LlamaCppEx do
     {chat_opts, gen_opts} =
       opts
       |> Options.validate!(@completion_opt_keys, "LlamaCppEx.stream_chat_completion/3")
-      |> split_chat_opts()
+      |> split_completion_opts()
 
     check_tool_grammar!(chat_opts, gen_opts)
 
-    case resolve_grammar_opts(gen_opts) do
-      {:ok, gen_opts} -> model_chat_chunk_stream(model, messages, chat_opts, gen_opts)
-      {:error, reason} -> [{:error, reason}]
+    case schema_grammar(chat_opts, gen_opts) do
+      {:ok, schema_grammar} ->
+        model_chat_chunk_stream(model, messages, chat_opts, gen_opts, schema_grammar)
+
+      {:error, reason} ->
+        [{:error, reason}]
     end
   end
 
@@ -775,25 +781,28 @@ defmodule LlamaCppEx do
     {chat_opts, gen_opts} =
       opts
       |> Options.validate!(@server_opt_keys, "LlamaCppEx.stream_chat_completion/3")
-      |> split_chat_opts()
+      |> split_completion_opts()
 
     check_tool_grammar!(chat_opts, gen_opts)
 
-    case resolve_grammar_opts(gen_opts) do
-      {:ok, gen_opts} -> server_chat_chunk_stream(server, messages, chat_opts, gen_opts)
-      {:error, reason} -> [{:error, reason}]
+    case schema_grammar(chat_opts, gen_opts) do
+      {:ok, schema_grammar} ->
+        server_chat_chunk_stream(server, messages, chat_opts, gen_opts, schema_grammar)
+
+      {:error, reason} ->
+        [{:error, reason}]
     end
   end
 
-  defp model_chat_chunk_stream(model, messages, chat_opts, gen_opts) do
+  defp model_chat_chunk_stream(model, messages, chat_opts, gen_opts, schema_grammar) do
     Stream.resource(
       fn ->
         with {:ok, prep} <- Chat.prepare(model, messages, chat_opts),
-             cfg = gen_config(gen_opts ++ prep.sampler_opts, :stream),
+             cfg = gen_config(gen_opts ++ completion_grammar(prep, schema_grammar), :stream),
              {:ok, ctx, sampler} <- create_gen_resources(model, prep.tokens, cfg) do
           {ref, gen_pid, cancel} = spawn_generator(ctx, sampler, prep.tokens, cfg.max_tokens)
 
-          chat_chunk_state(ref, cfg.timeout, Model.desc(model), chat_opts, prep.session)
+          chat_chunk_state(ref, cfg.timeout, Model.desc(model), prep.session)
           |> Map.put(:gen_pid, gen_pid)
           |> Map.put(:cancel, cancel)
         else
@@ -809,15 +818,8 @@ defmodule LlamaCppEx do
 
         %{phase: :streaming, ref: ref, timeout: timeout} = state ->
           receive do
-            {^ref, {:token, id, _text}} when state.session != nil ->
+            {^ref, {:token, id, _text}} ->
               session_token_chunks(state, id)
-
-            {^ref, {:token, _id, text}} ->
-              # Whole codepoints only — the thinking parser and consumers
-              # must never see a split multibyte sequence.
-              {out, pending} = UTF8Stream.push(state.utf8_pending, text)
-              state = %{state | utf8_pending: pending}
-              if out == "", do: {[], state}, else: token_chunks(state, out)
 
             {^ref, outcome} when outcome in [:eog, :done] ->
               finish_chunks(state, finish_reason(outcome))
@@ -845,11 +847,13 @@ defmodule LlamaCppEx do
     )
   end
 
-  defp server_chat_chunk_stream(server, messages, chat_opts, gen_opts) do
+  defp server_chat_chunk_stream(server, messages, chat_opts, gen_opts, schema_grammar) do
     timeout = Options.timeout(gen_opts, :stream)
 
     Stream.resource(
-      fn -> start_server_chat_stream(server, messages, chat_opts, gen_opts, timeout) end,
+      fn ->
+        start_server_chat_stream(server, messages, chat_opts, gen_opts, schema_grammar, timeout)
+      end,
       fn
         %{phase: :setup_failed, reason: reason} = state ->
           {[{:error, reason}], %{state | phase: :done}}
@@ -861,9 +865,6 @@ defmodule LlamaCppEx do
           receive do
             {^ref, {:token_id, id}} ->
               session_token_chunks(state, id)
-
-            {^ref, {:token, text}} ->
-              token_chunks(state, text)
 
             {^ref, {:done, reason}} ->
               finish_chunks(state, finish_reason(reason))
@@ -894,28 +895,27 @@ defmodule LlamaCppEx do
     )
   end
 
-  defp start_server_chat_stream(server, messages, chat_opts, gen_opts, timeout) do
+  defp start_server_chat_stream(server, messages, chat_opts, gen_opts, schema_grammar, timeout) do
     with {:ok, model} <- Server.fetch_model(server),
          {:ok, prep} <- Chat.prepare(model, messages, chat_opts),
          ref = make_ref(),
-         # A tool-call reply is rendered and parsed here, from token ids.
-         ids = if(prep.session, do: [token_ids: true], else: []),
+         # The reply is rendered and parsed here, from token ids.
          :ok <-
            Server.subscribe_stream_tokens(
              server,
              prep.tokens,
              ref,
-             gen_opts ++ prep.sampler_opts ++ ids
+             gen_opts ++ completion_grammar(prep, schema_grammar) ++ [token_ids: true]
            ) do
-      chat_chunk_state(ref, timeout, Model.desc(model), chat_opts, prep.session)
+      chat_chunk_state(ref, timeout, Model.desc(model), prep.session)
     else
       {:error, reason} -> %{phase: :setup_failed, reason: reason}
     end
   end
 
-  # One generated token of a tool-calling reply: feed it to the session, emit
-  # what the partial parse adds. Reaching a stop string ends the reply; the
-  # generation behind it is still running, hence `aborted?`.
+  # One generated token: feed it to the session, emit what the partial parse
+  # adds. Reaching a stop string ends the reply; the generation behind it is
+  # still running, hence `aborted?`.
   defp session_token_chunks(state, id) do
     case Chat.push_and_parse(state.session, [id]) do
       {:ok, diffs} ->
@@ -929,14 +929,10 @@ defmodule LlamaCppEx do
     end
   end
 
-  # The end of a reply: the last of the text, then the finish chunk.
-  defp finish_chunks(%{session: nil} = state, finish) do
-    {tail, state} = flush_pending_chunks(state)
-    {tail ++ [chunk(state, %{}, finish)], %{state | phase: :done}}
-  end
-
+  # The end of a reply: what the final parse adds, then the finish chunk. A
+  # reply the token limit cut off is parsed as partial.
   defp finish_chunks(state, finish) do
-    case Chat.parse(state.session, true) do
+    case Chat.parse(state.session, finish != "length") do
       {:ok, diffs, parsed} ->
         chunks = Enum.map(diffs, &diff_chunk(state, &1))
 
@@ -961,27 +957,18 @@ defmodule LlamaCppEx do
     chunk(state, %{tool_calls: [call]}, nil)
   end
 
-  # Emits any held-back text, then the error, then halts. Shared by both
-  # streaming clauses so the two cannot drift apart again.
+  # Emits the error, then halts. Shared by both streaming clauses so the two
+  # cannot drift apart again.
   #
   # `aborted?` is what the server-routed after-function reads: it has to
   # distinguish "the generation ended" from "we stopped listening", and `:phase`
   # cannot carry both because this function has to set `:done` to halt.
   defp halt_with_error(state, reason) do
-    {tail, state} = flush_pending_chunks(state)
-    {tail ++ [{:error, reason}], %{state | phase: :done, aborted?: true}}
-  end
-
-  defp flush_pending_chunks(%{utf8_pending: ""} = state), do: {[], state}
-
-  defp flush_pending_chunks(%{utf8_pending: pending} = state) do
-    token_chunks(%{state | utf8_pending: ""}, pending)
+    {[{:error, reason}], %{state | phase: :done, aborted?: true}}
   end
 
   # Shared per-stream state for the chat-completion chunk builders.
-  defp chat_chunk_state(ref, timeout, model_desc, chat_opts, session) do
-    enable_thinking = session == nil and Keyword.get(chat_opts, :enable_thinking, false)
-
+  defp chat_chunk_state(ref, timeout, model_desc, session) do
     %{
       ref: ref,
       timeout: timeout,
@@ -990,30 +977,8 @@ defmodule LlamaCppEx do
       model: model_desc,
       phase: :first,
       aborted?: false,
-      utf8_pending: "",
-      session: session,
-      enable_thinking: enable_thinking,
-      thinking_parser: if(enable_thinking, do: Thinking.stream_parser(thinking: true), else: nil)
+      session: session
     }
-  end
-
-  # Emits the chunk(s) for one generated token, routing through the thinking
-  # parser when enabled (one token can yield reasoning and content chunks).
-  defp token_chunks(%{enable_thinking: true} = state, text) do
-    {events, new_parser} = Thinking.feed(state.thinking_parser, text)
-    state = %{state | thinking_parser: new_parser}
-
-    chunks =
-      Enum.map(events, fn
-        {:thinking, t} -> chunk(state, %{reasoning_content: t}, nil)
-        {:content, t} -> chunk(state, %{content: t}, nil)
-      end)
-
-    {chunks, state}
-  end
-
-  defp token_chunks(state, text) do
-    {[chunk(state, %{content: text}, nil)], state}
   end
 
   defp chunk(state, delta, finish_reason) do
@@ -1031,28 +996,21 @@ defmodule LlamaCppEx do
   # caller matching only {:ok, _} silently consumed truncated or empty output,
   # and made this function's error branch unreachable.
   #
-  # With a chat session, each token also goes to it, and the reply ends early
-  # at one of the template's stop strings.
-  @spec collect_completion_tokens(reference(), timeout(), reference() | nil) ::
-          {:ok, %{texts: [String.t()], finish: String.t(), count: non_neg_integer()}}
-          | {:error, term()}
-  defp collect_completion_tokens(ref, timeout, session) do
-    collect_completion_tokens(ref, timeout, session, [], 0)
-  end
-
-  defp collect_completion_tokens(ref, timeout, session, texts, count) do
+  # Each token goes to the chat session, which holds the reply, and the reply
+  # ends early at one of the template's stop strings.
+  @spec collect_completion_tokens(reference(), timeout(), reference(), non_neg_integer()) ::
+          {:ok, %{finish: String.t(), count: non_neg_integer()}} | {:error, term()}
+  defp collect_completion_tokens(ref, timeout, session, count \\ 0) do
     receive do
-      {^ref, {:token, id, text}} ->
-        texts = [text | texts]
-
-        if session != nil and Chat.append(session, [id]) == :stop do
-          {:ok, %{texts: Enum.reverse(texts), finish: "stop", count: count + 1}}
+      {^ref, {:token, id, _text}} ->
+        if Chat.append(session, [id]) == :stop do
+          {:ok, %{finish: "stop", count: count + 1}}
         else
-          collect_completion_tokens(ref, timeout, session, texts, count + 1)
+          collect_completion_tokens(ref, timeout, session, count + 1)
         end
 
       {^ref, outcome} when outcome in [:eog, :done] ->
-        {:ok, %{texts: Enum.reverse(texts), finish: finish_reason(outcome), count: count}}
+        {:ok, %{finish: finish_reason(outcome), count: count}}
 
       {^ref, {:error, reason}} ->
         {:error, reason}
@@ -1064,6 +1022,30 @@ defmodule LlamaCppEx do
   defp random_hex(n) do
     :crypto.strong_rand_bytes(n) |> Base.encode16(case: :lower)
   end
+
+  # A chat completion's `:json_schema` goes to the template, whose grammar
+  # constrains only the final message. It is converted here as well: a schema
+  # llama.cpp rejects is an error before the model or the server is touched,
+  # and a template with no grammar for it falls back to this one.
+  defp schema_grammar(chat_opts, gen_opts) do
+    case Keyword.get(chat_opts, :json_schema) do
+      nil ->
+        {:ok, nil}
+
+      schema ->
+        if Keyword.get(gen_opts, :grammar) do
+          raise ArgumentError, "cannot use both :grammar and :json_schema options"
+        end
+
+        case Grammar.from_json_schema(schema) do
+          {:ok, gbnf} -> {:ok, gbnf}
+          {:error, message} -> {:error, {:invalid_json_schema, message}}
+        end
+    end
+  end
+
+  defp completion_grammar(%{sampler_opts: []}, gbnf) when is_binary(gbnf), do: [grammar: gbnf]
+  defp completion_grammar(prep, _schema_grammar), do: prep.sampler_opts
 
   # Turns `:json_schema` into `:grammar`. A schema is data, often from user
   # config, so one llama.cpp cannot convert is an error tuple rather than a

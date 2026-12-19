@@ -168,4 +168,85 @@ defmodule LlamaCppEx.ToolCallingTest do
   test "tool results and arguments cannot forge turns either", %{model: model} do
     LlamaCppEx.TestChat.assert_tool_text_cannot_forge_turns(model, [@weather])
   end
+
+  # Without tools the template's parser splits the reply too (Qwen3.5's prompt
+  # opens <think> itself, so the reply starts inside the reasoning). The server
+  # route gets a server of its own: a request left in the shared one's prefix
+  # cache shifts the numerics of the tool tests enough to flip this 0.8B
+  # model's choice to call the tool.
+  for route <- [:model, :server] do
+    test "#{route}: a reply cut off inside its reasoning is that reasoning", ctx do
+      target =
+        case unquote(route) do
+          :model ->
+            ctx.model
+
+          :server ->
+            start_supervised!(
+              {Server,
+               model_path: LlamaCppEx.TestModels.path!(:tools),
+               n_gpu_layers: -1,
+               n_parallel: 1,
+               n_ctx: 1024}
+            )
+        end
+
+      ask = [%{role: "user", content: "Explain why the sky is blue."}]
+
+      assert {:ok, completion} = LlamaCppEx.chat_completion(target, ask, max_tokens: 8, temp: 0.0)
+
+      assert [%{finish_reason: "length", message: message}] = completion.choices
+      assert message.content == ""
+      assert message.reasoning_content =~ ~r/\S/
+      refute message.reasoning_content =~ "<think>"
+    end
+  end
+
+  # Compared with the blocking completion rather than with an expected answer:
+  # where greedy decoding stops reasoning differs by backend (on Metal this
+  # prompt answers within 30 tokens, on the CI CPU it reasons past 300).
+  test "a streamed reply splits as the blocking completion does", %{model: model} do
+    ask = [%{role: "user", content: "What is 2 + 2? Answer briefly."}]
+    opts = [max_tokens: 300, temp: 0.0]
+
+    {:ok, completion} = LlamaCppEx.chat_completion(model, ask, opts)
+    [%{message: message, finish_reason: finish}] = completion.choices
+
+    choices =
+      model
+      |> LlamaCppEx.stream_chat_completion(ask, opts)
+      |> Enum.map(fn %ChatCompletionChunk{choices: [choice]} -> choice end)
+
+    reasoning = Enum.map_join(choices, &(&1.delta[:reasoning_content] || ""))
+    content = Enum.map_join(choices, &(&1.delta[:content] || ""))
+
+    assert reasoning =~ ~r/\S/
+    refute reasoning =~ "think>"
+    refute content =~ "think>"
+    assert reasoning == message.reasoning_content
+    assert content == message.content
+    assert List.last(choices).finish_reason == finish
+  end
+
+  test ":json_schema constrains the answer after the reasoning", %{model: model} do
+    schema = %{
+      "type" => "object",
+      "properties" => %{"answer" => %{"type" => "integer"}},
+      "required" => ["answer"],
+      "additionalProperties" => false
+    }
+
+    ask = [%{role: "user", content: "What is 6 times 7?"}]
+
+    assert {:ok, completion} =
+             LlamaCppEx.chat_completion(model, ask,
+               json_schema: schema,
+               max_tokens: 600,
+               temp: 0.0
+             )
+
+    assert [%{finish_reason: "stop", message: message}] = completion.choices
+    assert message.reasoning_content =~ ~r/\S/
+    assert %{"answer" => 42} = JSON.decode!(message.content)
+  end
 end

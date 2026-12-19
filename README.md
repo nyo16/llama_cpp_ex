@@ -353,6 +353,13 @@ model
 ], json_schema: schema, temp: 0.0)
 ```
 
+The chat completions hand the schema to the chat template, as llama-server's
+`response_format` does: the template's grammar constrains the final message and
+leaves the model's reasoning before it free, so a reasoning model still thinks
+first and its reasoning lands in `reasoning_content`. A template with no grammar
+for a schema gets the schema's grammar from the first token, which is what
+`generate/3`, `stream/3`, `chat/3` and `stream_chat/3` always do.
+
 > **Tip:** Set `"additionalProperties" => false` in your schema to produce a tighter grammar
 > that avoids potential issues with the grammar sampler.
 
@@ -446,7 +453,7 @@ messages =
 - `:tool_choice` — `:auto` (default), `:none` (the tools are left out of the prompt, so the reply is text), `:required` (the reply cannot end without a call), or `%{type: "function", function: %{name: "get_weather"}}` to offer only that tool and require a call.
 - `:parallel_tool_calls` — allow several calls in one reply (default `false`).
 - Streaming yields OpenAI's deltas: `%{tool_calls: [%{index: 0, id: "call_…", type: "function", function: %{name: "get_weather", arguments: "{"}}]}` when a call starts, then `%{tool_calls: [%{index: 0, function: %{arguments: "\"city\":…"}}]}` fragments; the last chunk has `finish_reason: "tool_calls"`.
-- With tools, `reasoning_content` is split out by the template's parser. The tool-call grammar comes from the template, so `:grammar` and `:json_schema` raise `ArgumentError` alongside tools (unless `tool_choice: :none`).
+- The template's parser splits every chat completion, with tools or without: reasoning goes to `reasoning_content` whatever its markup (`<think>`, Muse Glimmer's `to=self`, gpt-oss channels), and a reply cut off by `:max_tokens` inside its reasoning comes back as that reasoning with `content: ""` and `finish_reason: "length"`. The tool-call grammar comes from the template, so `:grammar` and `:json_schema` raise `ArgumentError` alongside tools (unless `tool_choice: :none`).
 - Works the same through a `LlamaCppEx.Server`.
 
 ### Special tokens in message content
@@ -1097,6 +1104,12 @@ speculation on top of a model-based drafter. Those are not exposed here.
 - [`z-lab/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF)
   — DFlash 2 for Qwen3.8-27B (Q4_K_M 1.1 GB). Pairs with any quantization of
   the target, NVFP4 included.
+- [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
+  — `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.9 GB) for Meta's Muse
+  Glimmer 1.5. On M1 Max with `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, 200
+  greedy tokens of code, end to end: plain 11.8 tok/s, `n_draft: 4` 33.6
+  (2.8×), `n_draft: 15` 45.7 (3.9×, 60% accepted), output identical to plain
+  decode.
 
 ### Models with MTP heads
 

@@ -93,8 +93,9 @@ The NIF uses these key APIs (grep `llama_nif.cpp` for the full list):
 - `common_chat_parse`, `common_chat_msg_diff::compute_diffs`,
   `common_chat_msgs_parse_oaicompat`, `common_chat_tools_parse_oaicompat`,
   `common_chat_tool_choice_parse_oaicompat`, `common_chat_templates_get_caps`,
-  `common_sampling_add_preserved_tokens` / `_add_grammar_triggers` — tool
-  calling (`chat_session_*` in `llama_nif.cpp`)
+  `common_sampling_add_preserved_tokens` / `_add_grammar_triggers` — every
+  chat completion's reply parsing, tool calls included (`chat_session_*` in
+  `llama_nif.cpp`)
 - `llama_sampler_init_grammar_lazy_patterns` — the lazy tool-call grammar
 - `llama_vocab_get_attr`, `llama_vocab_get_text` — `input_tokenize.cpp`
   rebuilds the special-token partition `llama_tokenize` does internally
@@ -589,6 +590,38 @@ tables) and request options (`score_readout`, `abstain_below`, `set_size`,
 #33987, #34908), with caller text in `:unit` and multi-label keys/descriptions
 guarded as input spans and verified against upstream `llama-server` on
 `tinylaya`, `tinyopenjev`, and `d1-2B`.
+
+Re-checked at `075e6c75d` (b13517), covering the 93 commits from
+`bca9a7498`, as a source diff: #1, #2 and #3 are as above.
+`ggml-cpu/CMakeLists.txt` only gains the SpacemiT
+`RISCV_BINUTILS_NEED_SPACEMIT_PREFIX` define (#31677); the `-mcpu=native`
+probe is untouched. The `ggml-cuda.cu` diff is TQ1_0/TQ2_0 in `supports_op`
+(#31512), nowhere near `ggml_backend_cuda_comm_init`. `ggml-rpc` and
+`ggml-rpc.h` were not touched and `ggml.h` only changes its Windows export
+macro, so the RPC protocol stays 12.0.0 with `GGML_OP_COUNT` 101. Not
+re-measured: no Spark for this bump.
+
+`llama.h` adds `llama_model_n_embd_nextn` (#34462): the NextN/MTP row width,
+split from `n_embd_out` because qwen4exp and deepseek4 read an `hc * n_embd`
+residual. `common_speculative`'s draft-mtp assert now compares it, so
+`MTP.init/2` does too (`Model.n_embd_nextn/1`). `llama_model_default_params`
+and `llama_context_default_params` are untouched. `src/llama-vocab.cpp`
+replaces `std::regex` in the BPE pre-tokenizer (#35021), adds UGM byte
+fallback (#34983) and Aion's RSTRIP markers; `tokenizer_st_partition`,
+`cache_special_tokens` and the BOS/EOS/SEP rules are untouched, so
+`input_tokenize.cpp` needs nothing. No decision code changed
+(`server-decision.{h,cpp}` untouched; the `server-context.cpp` commits are
+#33562, #32358 and #34318), so the port stays "Ported at" `bca9a7498`.
+
+Muse Glimmer 1.5's template escapes `<|` in every piece of caller text it
+renders, so `TestChat.assert_content_cannot_forge_turns` does not hold for it
+(the escaped markup costs 14 more tokens than its literal spelling) while no
+special token is forged. Upstream forces `<|start|>` and `<|message|>` to
+`USER_DEFINED` for every vocabulary (the gpt-oss hack in
+`llama_vocab::impl::load`), so `input_policy::literal` lets them match in
+caller text; checked on `unsloth/Muse-Glimmer-1.5-30B-GGUF` that user,
+system, reasoning, tool-argument and tool-result text adds no token id
+`>= 200000` to the prompt.
 
 | # | Upstream defect | Our workaround | Still needed? |
 |---|---|---|---|

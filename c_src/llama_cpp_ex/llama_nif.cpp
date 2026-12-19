@@ -1071,20 +1071,28 @@ int64_t model_n_embd(ErlNifEnv* env, fine::ResourcePtr<LlamaModel> model) {
 }
 LLAMA_NIF(model_n_embd, 0);
 
-// Output-side embedding width: the row width of llama_get_embeddings_* and
-// what an MTP draft head consumes. Equal to `n_embd` for most architectures,
-// but not all — embeddinggemma-2 projects a 512-wide hidden state to 768-wide
-// embeddings, and gemma4-assistant has a small `n_embd` with the target's
-// `n_embd_out`. Upstream reads this one in speculative.cpp ("MTP input row
-// width must match the target h_nextn width") and enforces the target/draft
-// match with a GGML_ASSERT — an unconditional ggml_abort that takes the whole
-// VM down rather than failing the call. A separate drafter GGUF is the only way
-// to reach that assert, so MTP.init/2 compares this across the two models
-// before it builds anything.
+// Output-side embedding width: the row width of llama_get_embeddings_*. Equal
+// to `n_embd` for most architectures, but not all — embeddinggemma-2 projects
+// a 512-wide hidden state to 768-wide embeddings.
 int64_t model_n_embd_out(ErlNifEnv* env, fine::ResourcePtr<LlamaModel> model) {
     return llama_model_n_embd_out(model->model);
 }
 LLAMA_NIF(model_n_embd_out, 0);
+
+// Row width of the NextN/MTP hidden state an MTP draft head consumes. Falls
+// back to `n_embd_out` and differs from it only where the head reads a wider
+// residual than the embedding output (qwen4exp, deepseek4: hc * n_embd);
+// gemma4-assistant has a small `n_embd` with the target's width here.
+// Upstream reads this one in speculative.cpp ("MTP input row width must match
+// the target h_nextn width") and enforces the target/draft match with a
+// GGML_ASSERT — an unconditional ggml_abort that takes the whole VM down
+// rather than failing the call. A separate drafter GGUF is the only way to
+// reach that assert, so MTP.init/2 compares this across the two models before
+// it builds anything.
+int64_t model_n_embd_nextn(ErlNifEnv* env, fine::ResourcePtr<LlamaModel> model) {
+    return llama_model_n_embd_nextn(model->model);
+}
+LLAMA_NIF(model_n_embd_nextn, 0);
 
 // Number of MTP / "next-N" prediction layers the checkpoint carries. Zero means
 // the GGUF has no MTP head at all, which is a different situation from a model
@@ -2713,7 +2721,7 @@ static common_json guard_chat_request(const caller_text_guard& guard, const comm
                 messages.push_back(m);
             }
             out[key] = messages;
-        } else if (key == "tools") {
+        } else if (key == "tools" || key == "json_schema") {
             out[key] = guard_key(guard, val, "description", g);
         } else {
             out[key] = val;
@@ -2727,11 +2735,14 @@ static common_json guard_chat_request(const caller_text_guard& guard, const comm
 //   {"messages": [OpenAI-shaped messages], "add_generation_prompt": bool,
 //    "enable_thinking": bool, "chat_template_kwargs": {"name": "<JSON text>"},
 //    "tools": [OpenAI-shaped tools], "tool_choice": "auto" | "none" | "required",
-//    "parallel_tool_calls": bool}
+//    "parallel_tool_calls": bool, "json_schema": {JSON schema}}
 //
 // Only "messages" is required. Messages go through upstream's own OpenAI
 // parser, so a role "tool" message with tool_call_id and an assistant message
-// with tool_calls reach the template the way llama-server passes them.
+// with tool_calls reach the template the way llama-server passes them. A
+// "json_schema" goes to the template's handler, which constrains the final
+// message to it and leaves the reasoning before it free, as llama-server's
+// response_format does.
 static common_chat_templates_inputs chat_request_inputs(LlamaModel& model, const common_json& raw, guarded_text& g) {
     const common_json req = guard_chat_request(model.chat_guard(), raw, g);
 
@@ -2754,14 +2765,18 @@ static common_chat_templates_inputs chat_request_inputs(LlamaModel& model, const
             inputs.chat_template_kwargs[key] = value.get<std::string>();
         }
     }
+    // The reply is parsed with the template's own parser; have it split
+    // reasoning out, as llama-server's default ("auto") does. Only the parser
+    // reads this, not the rendering.
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    if (req.contains("json_schema")) {
+        inputs.json_schema = req.at("json_schema").dump();
+    }
     if (req.contains("tools")) {
         inputs.tools = common_chat_tools_parse_oaicompat(req.at("tools"));
         inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(
             req.value("tool_choice", common_json("auto")), inputs.tools);
         inputs.parallel_tool_calls = req.value("parallel_tool_calls", false);
-        // The reply is parsed with the template's own parser; have it split
-        // reasoning out, as llama-server's default ("auto") does.
-        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
 
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
             // Upstream still describes the tools to the model and parses the
@@ -2982,28 +2997,30 @@ static common_json chat_msg_json(const common_chat_msg& msg) {
     };
 }
 
-// Parses the reply so far. `final` parses it as complete. Returns JSON:
+// Parses the finished reply into the message, plus the deltas since the last
+// parse. Returns JSON:
 // {"diffs": [{"content": s} | {"reasoning_content": s} |
 //            {"tool_call": {"index": i, "id": s, "name": s, "arguments": s}}],
-//  "message": {...}}, "message" only when final. A partial parse that has
-// nothing new returns no diffs.
+//  "message": {...}}.
+// `complete` is false for a reply cut off by the token limit: it is parsed as
+// partial, so a reply that stops inside the reasoning comes back as that
+// reasoning and no content, rather than failing a parser that expects the
+// message to end (Muse Glimmer's `to=self` block needs its <|eom|>).
 std::variant<fine::Ok<std::string>, fine::Error<std::string>>
-chat_session_parse(ErlNifEnv* env, fine::ResourcePtr<LlamaChatSession> session, bool final) {
+chat_session_parse(ErlNifEnv* env, fine::ResourcePtr<LlamaChatSession> session, bool complete) {
     auto& s = *session;
     try {
         common_chat_msg parsed;
-        if (final) {
+        if (complete) {
             parsed = common_chat_parse(s.input, false, s.parser_params);
             s.last_parsed_len = s.input.size();
         } else {
-            const size_t complete = utf8_complete_prefix(s.input.text);
-            if (complete == s.last_parsed_len) {
-                return fine::Ok(std::string("{\"diffs\":[]}"));
-            }
-            parsed = complete == s.input.size()
+            // The limit can fall inside a UTF-8 sequence.
+            const size_t whole = utf8_complete_prefix(s.input.text);
+            parsed = whole == s.input.size()
                 ? common_chat_parse(s.input, true, s.parser_params)
-                : common_chat_parse(s.input.substr(0, complete), true, s.parser_params);
-            s.last_parsed_len = complete;
+                : common_chat_parse(s.input.substr(0, whole), true, s.parser_params);
+            s.last_parsed_len = whole;
         }
 
         common_json diffs = common_json::array();
@@ -3028,10 +3045,7 @@ chat_session_parse(ErlNifEnv* env, fine::ResourcePtr<LlamaChatSession> session, 
             s.msg = std::move(parsed);
         }
 
-        common_json out = {{"diffs", diffs}};
-        if (final) {
-            out["message"] = chat_msg_json(s.msg);
-        }
+        const common_json out = {{"diffs", diffs}, {"message", chat_msg_json(s.msg)}};
         return fine::Ok(out.dump_safe());
     } catch (const std::exception& e) {
         return fine::Error(std::string(e.what()));

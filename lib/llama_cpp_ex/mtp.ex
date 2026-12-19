@@ -286,10 +286,10 @@ defmodule LlamaCppEx.MTP do
       # pair would take the VM down instead of returning an error. Only a
       # separate drafter can be mismatched, so this is checked on this branch
       # alone, and before any context is built.
-      Model.n_embd_out(draft) != Model.n_embd_out(target) ->
+      Model.n_embd_nextn(draft) != Model.n_embd_nextn(target) ->
         {:error,
-         "draft_model hidden width #{Model.n_embd_out(draft)} does not match the " <>
-           "target's #{Model.n_embd_out(target)}; the sidecar belongs to a " <>
+         "draft_model hidden width #{Model.n_embd_nextn(draft)} does not match the " <>
+           "target's #{Model.n_embd_nextn(target)}; the sidecar belongs to a " <>
            "different model than the one it was paired with"}
 
       true ->

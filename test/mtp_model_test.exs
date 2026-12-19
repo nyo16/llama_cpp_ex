@@ -215,7 +215,7 @@ defmodule LlamaCppEx.MTPSidecarTest do
 
     # Upstream compares these two with a GGML_ASSERT, which aborts the VM rather
     # than failing a call, so the pair must agree before init/2 builds anything.
-    assert LlamaCppEx.Model.n_embd_out(d) == LlamaCppEx.Model.n_embd_out(t)
+    assert LlamaCppEx.Model.n_embd_nextn(d) == LlamaCppEx.Model.n_embd_nextn(t)
   end
 
   test "init/2 builds a session from the pair", %{session: session} do
@@ -427,12 +427,12 @@ defmodule LlamaCppEx.MTPE4BSidecarTest do
     assert LlamaCppEx.Model.n_layer_nextn(d) > 0
     assert LlamaCppEx.Model.n_layer_nextn(t) == 0
 
-    assert LlamaCppEx.Model.n_embd_out(d) == LlamaCppEx.Model.n_embd_out(t)
+    assert LlamaCppEx.Model.n_embd_nextn(d) == LlamaCppEx.Model.n_embd_nextn(t)
   end
 
-  test "gemma4-assistant has a narrow draft width and a wide output width", %{draft: d} do
-    # gemma4-assistant: n_embd is the assistant width, n_embd_out is the target.
-    assert LlamaCppEx.Model.n_embd(d) != LlamaCppEx.Model.n_embd_out(d)
+  test "gemma4-assistant has a narrow draft width and a wide head width", %{draft: d} do
+    # gemma4-assistant: n_embd is the assistant width, n_embd_nextn the target's.
+    assert LlamaCppEx.Model.n_embd(d) != LlamaCppEx.Model.n_embd_nextn(d)
   end
 
   test "init/2 builds a session from the pair", %{session: session} do
