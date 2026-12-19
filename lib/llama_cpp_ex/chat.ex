@@ -83,15 +83,16 @@ defmodule LlamaCppEx.Chat do
   end
 
   @doc false
-  # Renders and tokenizes `messages` for generation. Returns the prompt tokens
-  # and, when `:tools` are given, a session that parses the reply into
-  # content, reasoning and tool calls, plus the sampler options carrying the
-  # template's tool-call grammar.
+  # Renders and tokenizes `messages` for generation. Returns the prompt tokens,
+  # a session that parses the reply with the template's own parser into
+  # content, reasoning and tool calls, and the sampler options carrying the
+  # template's grammar when one was asked for: a tool-call grammar, or the
+  # grammar of `:json_schema`, which constrains only the final message.
   @spec prepare(LlamaCppEx.Model.t(), [message()], keyword()) ::
           {:ok,
            %{
              tokens: [integer()],
-             session: reference() | nil,
+             session: reference(),
              sampler_opts: keyword()
            }}
           | {:error, term()}
@@ -99,17 +100,12 @@ defmodule LlamaCppEx.Chat do
     with {:ok, request} <- request_json(messages, opts),
          {:ok, session, tokens, info} <-
            model.ref |> LlamaCppEx.NIF.chat_session_new(request) |> label_error() do
-      cond do
-        tool_grammar?(opts) ->
-          {:ok,
-           %{tokens: tokens, session: session, sampler_opts: grammar_opts(JSON.decode!(info))}}
+      sampler_opts =
+        if tool_grammar?(opts) or Keyword.has_key?(opts, :json_schema),
+          do: grammar_opts(JSON.decode!(info)),
+          else: []
 
-        tools?(opts) ->
-          {:ok, %{tokens: tokens, session: session, sampler_opts: []}}
-
-        true ->
-          {:ok, %{tokens: tokens, session: nil, sampler_opts: []}}
-      end
+      {:ok, %{tokens: tokens, session: session, sampler_opts: sampler_opts}}
     end
   end
 
@@ -145,14 +141,16 @@ defmodule LlamaCppEx.Chat do
   end
 
   @doc false
-  # Parses the reply so far into deltas (`final: false`) or into the final
-  # message. Deltas are `{:content, text}`, `{:reasoning_content, text}` and
+  # Parses the finished reply into the message, plus the deltas since the last
+  # parse. `complete` is false for a reply the token limit cut off, which is
+  # parsed as partial: cut inside its reasoning, it is that reasoning and no
+  # content. Deltas are `{:content, text}`, `{:reasoning_content, text}` and
   # `{:tool_call, %{index, id, name, arguments}}`, with "" for an unchanged
   # id or name.
   @spec parse(reference(), boolean()) ::
-          {:ok, [tuple()], map() | nil} | {:error, {:chat_parse_failed, String.t()}}
-  def parse(session, final) do
-    case LlamaCppEx.NIF.chat_session_parse(session, final) do
+          {:ok, [tuple()], map()} | {:error, {:chat_parse_failed, String.t()}}
+  def parse(session, complete) do
+    case LlamaCppEx.NIF.chat_session_parse(session, complete) do
       {:ok, json} ->
         decoded = JSON.decode!(json)
         {:ok, Enum.map(decoded["diffs"], &diff/1), message(decoded["message"])}
@@ -169,8 +167,6 @@ defmodule LlamaCppEx.Chat do
     {:tool_call,
      %{index: tc["index"], id: tc["id"], name: tc["name"], arguments: tc["arguments"]}}
   end
-
-  defp message(nil), do: nil
 
   defp message(msg) do
     %{
@@ -222,10 +218,14 @@ defmodule LlamaCppEx.Chat do
             end)
         }
         |> Map.merge(tool_fields)
+        |> put_schema(Keyword.get(opts, :json_schema))
 
       {:ok, JSON.encode!(request)}
     end
   end
+
+  defp put_schema(request, nil), do: request
+  defp put_schema(request, schema), do: Map.put(request, "json_schema", schema)
 
   defp tool_fields(opts) do
     case Keyword.get(opts, :tools, []) do

@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.8.83
+
+llama.cpp bumped from `bca9a7498` to `075e6c75d` (93 commits, `b13517`), and chat completions are parsed by the chat template's own parser, with or without tools, as llama-server parses them.
+
+> **Breaking:** `chat_completion/3` and `stream_chat_completion/3` without `:tools` used to return the raw reply as `content` and split `<think>` out only when `enable_thinking: true` was passed explicitly, although the template renders thinking prompts by default. A thinking model's reasoning now lands in `reasoning_content` (streamed as `%{reasoning_content: _}` deltas) and `content` is the answer alone. `chat/3`, `stream_chat/3` and the `ModelManager` chat functions still return raw text.
+
+- **Chat completions**:
+  - Channel-format models without tools: Muse Glimmer 1.5 (`to=self` / `to=user` messages) and gpt-oss (channels) used to return their message markup in `content` (`" to=self<|message|>…<|start|>assistant to=user<|message|>391"`); they now return `content: "391"` with the reasoning in `reasoning_content`.
+  - A reply the `:max_tokens` limit cuts off is parsed as partial, with or without tools. One cut inside its reasoning returns that reasoning, `content: ""` and `finish_reason: "length"`, instead of `{:error, {:chat_parse_failed, _}}` on templates whose reasoning block must be closed (Muse Glimmer).
+  - `:json_schema` goes to the chat template, as llama-server's `response_format` does: its grammar constrains the final message and leaves the reasoning before it free, where the schema's grammar used to apply from the first token and skip the reasoning (on Muse Glimmer, also the message headers the model was trained to write). A template with no grammar for the schema falls back to the old behaviour. The schema's `description`s are guarded like tool descriptions. `generate/3`, `stream/3`, `chat/3` and `stream_chat/3` are unchanged.
+  - The template's stop strings now end replies without tools too.
+- **Muse Glimmer 1.5**: Meta's dense 30B model (`muse-glimmer`, the architecture llama.cpp already loaded for 1.0) runs through the binding: text generation, chat completions with and without tools (upstream's Glimmer parser splits the `to=self` reasoning into `reasoning_content` and reads tool calls in its ATEM format), and DFlash speculative decoding with its drafter (`MTP.init(target, type: :dflash, draft_model: drafter)`). The reasoning level is the template's `reasoning_effort` (`chat_template_kwargs: [{"reasoning_effort", ~s("low")}]`; `low`, `medium`, `high` or the default `xhigh`); `enable_thinking` does not turn it off. Image and video input (#35153, #35170, #35195) are libmtmd-only and not part of this build.
+- **MTP**: adds `LlamaCppEx.Model.n_embd_nextn/1` (`llama_model_n_embd_nextn`, #34462), the row width an MTP head reads. `MTP.init/2` now compares it, not `n_embd_out/1`, between a target and a sidecar head, as upstream's assert does; the two differ on qwen4exp and deepseek4, whose head reads the hyper-connection residual.
+- **Models**: adds Mistral NemoChonk Nano and Flash (#35028) with their built-in MTP (#35052) and Aion Instruct (#34205), reads the EXAONE 4 sliding window from the GGUF (#35037), merges `qkv_gate` and `ssm_beta_alpha` for Qwen3.5-MoE (#35001), validates the T5 decoder layer count (#35076), and rejects overlapping Qwen4-Exp PLE head ranges (#34916).
+- **Tokenizer**: replaces `std::regex` with a dedicated pre-tokenizer regex engine (#35021, #35193), adds a byte fallback to the UGM tokenizer (#34983), and defaults `clean_spaces` to false for exaone-moe (#35060).
+- **Context & KV cache**: recreates the (still empty) KV cache with a transposed V when automatic flash attention resolves to disabled (#26460), moves memory creation into the model classes (#35070), stops sharing compute buffers under `split_mode: :tensor` (#34863), sizes the unified KV cache's k-pool reserve by its stream count (#34964), and decides the MoE cache's in-graph lookup after experts are pinned (#34577).
+- **Chat & Jinja**: respects string tool arguments in the autoparser analysis (#34927), stops lexing member numerics as floats (#35114), makes `dictsort` return tuples (#35099), and fixes `in` with an array on the left (#34995).
+- **Backends**: Metal processes more rows per simdgroup in k-quant `MUL_MAT_ID` mat-vec (#34822). CUDA adds TQ1_0/TQ2_0 (#31512), few-row MMQ for MXFP4 (#34768), split gate/up reads for small-k MMVQ (#33019), the indexed bias in the FA MMA f16 kernel (#33180), the tile kernel for DKQ=576 with a separate V (#34962), and a faster sparse-tile FA mask (#32741). CPU adds an SVE Q4_K GEMV (#27470) and broadcast weights in the tiled VNNI microkernel (#34472).
+- **RPC**: unchanged at protocol 12.0.0 (`GGML_OP_COUNT` 101); a v0.8.82 worker and a v0.8.83 client interoperate.
+
 ## v0.8.82
 
 llama.cpp bumped from `65c49a2e2` to `bca9a7498` (203 commits, `b13415+9`, llama.cpp `1.2.0-dev` / ggml `1.3.0`).
