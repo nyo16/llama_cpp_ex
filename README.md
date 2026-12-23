@@ -190,7 +190,7 @@ model
 Download GGUF models directly from HuggingFace Hub. Requires the optional `:req` dependency:
 
 ```elixir
-{:req, "~> 0.5 or ~> 0.6"}
+{:req, "~> 0.7"}
 ```
 
 ```elixir
@@ -383,7 +383,7 @@ IO.puts(gbnf)
 
 ### Ecto Schema Integration
 
-Convert Ecto schema modules to JSON Schema automatically (requires `{:ecto, "~> 3.0"}` — optional dependency):
+Convert Ecto schema modules to JSON Schema automatically (requires `{:ecto, "~> 3.15"}` — optional dependency):
 
 ```elixir
 defmodule MyApp.Person do

@@ -4,7 +4,7 @@ defmodule LlamaCppEx.Hub do
 
   Requires the optional `req` dependency. Add it to your `mix.exs`:
 
-      {:req, "~> 0.5"}
+      {:req, "~> 0.7"}
 
   ## Examples
 
@@ -477,7 +477,7 @@ defmodule LlamaCppEx.Hub do
     else
       {:error,
        "the :req dependency is required for HuggingFace Hub downloads. " <>
-         "Add {:req, \"~> 0.5\"} to your mix.exs deps."}
+         "Add {:req, \"~> 0.7\"} to your mix.exs deps."}
     end
   end
 

@@ -133,7 +133,7 @@ end
 defmodule LlamaCppEx.MixProject do
   use Mix.Project
 
-  @version "0.8.83"
+  @version "0.8.84"
   @source_url "https://github.com/nyo16/llama_cpp_ex"
 
   def project do
@@ -196,8 +196,12 @@ defmodule LlamaCppEx.MixProject do
       {:elixir_make, "~> 0.10.1", runtime: false},
       {:fine, "~> 0.1", runtime: false},
       {:telemetry, "~> 1.0"},
-      {:ecto, "~> 3.0", optional: true},
-      {:req, "~> 0.5 or ~> 0.6 or ~> 0.7", optional: true},
+      # Constrain the transitive dependencies without installing either integration.
+      {:ecto, "~> 3.15", optional: true},
+      {:decimal, "~> 3.2 and >= 3.2.1", optional: true},
+      {:req, "~> 0.6 and >= 0.6.1", optional: true},
+      {:mint, "~> 1.12 and >= 1.12.1", optional: true},
+      {:hpax, "~> 1.1 and >= 1.1.1", optional: true},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},

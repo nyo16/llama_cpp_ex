@@ -2,7 +2,7 @@ defmodule LlamaCppEx.Schema do
   @moduledoc """
   Converts Ecto schema modules to JSON Schema maps for structured output.
 
-  Requires `{:ecto, "~> 3.0"}` as an optional dependency. If Ecto is not
+  Requires `{:ecto, "~> 3.15"}` as an optional dependency. If Ecto is not
   available, calling these functions will raise at runtime.
 
   ## Type Mapping
@@ -56,7 +56,7 @@ defmodule LlamaCppEx.Schema do
   @spec to_json_schema(module()) :: map()
   def to_json_schema(module) do
     unless Code.ensure_loaded?(Ecto.Schema) do
-      raise "Ecto is required for LlamaCppEx.Schema. Add {:ecto, \"~> 3.0\"} to your deps."
+      raise "Ecto is required for LlamaCppEx.Schema. Add {:ecto, \"~> 3.15\"} to your deps."
     end
 
     unless function_exported?(module, :__schema__, 1) do

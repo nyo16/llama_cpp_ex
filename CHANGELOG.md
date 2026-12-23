@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.84
+
+- **Security**: the optional Hub client now requires Req 0.6.1, Mint 1.12.1
+  and HPAX 1.1.1 or later. Schema conversion requires Ecto 3.15 and Decimal
+  3.2.1 or later. Neither integration is installed by default.
+- The llama.cpp revision and native code are unchanged.
+
 ## v0.8.83
 
 llama.cpp bumped from `bca9a7498` to `075e6c75d` (93 commits, `b13517`), and chat completions are parsed by the chat template's own parser, with or without tools, as llama-server parses them.
