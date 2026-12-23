@@ -236,7 +236,9 @@ defmodule LlamaCppEx.ToolCallingTest do
       "additionalProperties" => false
     }
 
-    ask = [%{role: "user", content: "What is 6 times 7?"}]
+    # Keep the reasoning short enough to reach the grammar on CPU. Only the
+    # schema, not the prompt, tells the model to produce a JSON object.
+    ask = [%{role: "user", content: "6 × 7 = ? Reply with just the number."}]
 
     assert {:ok, completion} =
              LlamaCppEx.chat_completion(model, ask,
