@@ -62,12 +62,22 @@ release problem.
   selectors). llama.cpp gates features such as Metal residency sets on SDK
   macros, and they switch on silently (#116).
 - After a release, smoke-test end to end from a fresh `/tmp` project that
-  depends on the published version, using the models in `~/Downloads`.
+  depends on the published version, using the models in `~/Downloads/models`.
   Run it without `GGML_METAL_NO_RESIDENCY` and check the exit status, not
   only the pass count.
 
 ## Tests
 
+- Real models live in `~/Downloads/models`, by kind, and a release's tagged
+  runs use them — `models/` in the repo holds CI's tiny pins only:
+  - `chat/`: Qwen3.5-0.8B/2B/4B/9B, Qwen3.8-27B, Qwen4-35B-A3B (two shards),
+    Llama-3.2-1B, Muse-Glimmer-1.5-30B, Inkling-2-Mini, gpt-oss-20b
+  - `decision/`: tinylaya, tinyopenjev, d1-2B, d1-3B, d1-omni-600M,
+    Decision-2.0-Kai-0.6B, vllm-decision2-Kai-0.6B, vllm-d3-edge,
+    h2o-lightning-4b, Cloudflare clef-flash
+  - `drafts/`: mtp-Qwen3.8-27B, mtp-Qwen4-35B-A3B, Inkling-2-Mini-DFlash2,
+    dflash-Muse-Glimmer-1.5-30B
+  - `embeddings/`: Qwen3-Embedding-0.6B-f16, embeddinggemma-2 (BF16, Q8_0)
 - A test-side `:telemetry.attach` filters on an identity the test owns
   (`%{server: ^server}`, a ref) and detaches in `on_exit`. A linked server can
   outlive its test and emit after replying.
