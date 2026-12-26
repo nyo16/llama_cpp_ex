@@ -613,6 +613,47 @@ fallback (#34983) and Aion's RSTRIP markers; `tokenizer_st_partition`,
 (`server-decision.{h,cpp}` untouched; the `server-context.cpp` commits are
 #33562, #32358 and #34318), so the port stays "Ported at" `bca9a7498`.
 
+Re-checked at `9835ebd03` (b13721), covering the 204 commits from
+`075e6c75d`, as a source diff: #1, #2 and #3 are as above.
+`ggml-cpu/CMakeLists.txt`, `ggml/include/ggml.h`, `ggml-rpc.h` and
+`ggml-rpc.cpp` were not touched, so the `-mcpu=native` probe is unchanged and
+the RPC protocol stays 12.0.0 with `GGML_OP_COUNT` 101 (the only `ggml-rpc`
+change is its `CMakeLists.txt` linking `network` on Haiku, #33168);
+`ggml_backend_rpc_start_server` still returns `void`. The `ggml-cuda.cu` diff
+is MMQ re-quantization on load, MMVQ launch simplification, cuBLAS/MMQ
+selection on sm_80 and graph-optimize work, none of it near
+`ggml_backend_cuda_comm_init`. Not re-measured: no Spark for this bump.
+
+`llama.h` adds `llama_context_params::kv_offload_dir` (#34174), a directory
+for the mapped K/V file of the sparse attention layers;
+`llama_model_default_params` and `llama_context_default_params` are otherwise
+untouched and the new field defaults to `nullptr`, which the NIF inherits.
+`src/llama-ext.h` adds `llama_batch_ext_add_embd_tensor` and
+`llama_model_n_layer_offload` (both for mtmd, which this build does not link)
+and `LLAMA_MAX_POOL_SPANS`. `src/llama-vocab.cpp` only changes
+`llama_vocab_get_bpe_pre` (#35163, #35303, #35304);
+`tokenizer_st_partition`, `cache_special_tokens` and the BOS/EOS/SEP rules are
+untouched, so `input_tokenize.cpp` needs nothing.
+
+`common/chat.h` replaces the `common_chat_params_init_fn` function pointer
+with a `common_chat_dialect` class per template and drops
+`common_chat_try_specialized_template` (#35332); the NIF calls neither, only
+`common_chat_templates_init`/`_apply`/`common_chat_parse`, so it is unaffected.
+`common_chat_templates_inputs` gains `prompt_hints` (default true, #33394),
+which appends a tool hint to the last user message — but only for a named or
+`allowed_tools` choice, and `LlamaCppEx.Chat` sends `"auto"`, `"none"` or
+`"required"` after filtering the tools itself, so `common_chat_tool_choice`
+reaches the template with an empty `allowed` list and no hint is injected.
+`common_batch` gains an `embd_source` indirection (#35055, #35273) used by
+mtmd; the MTP path's plain `add_embd` entries are unchanged.
+
+`ggml-metal` dropped its MetalKit dependency (#34287), so the `Makefile` links
+`-framework Metal` alone on a Metal build.
+
+No decision code changed except vllm-d3 video input
+(`can_use_videos`, #35240), which is libmtmd-only, so the port stays
+"Ported at" `bca9a7498`.
+
 Muse Glimmer 1.5's template escapes `<|` in every piece of caller text it
 renders, so `TestChat.assert_content_cannot_forge_turns` does not hold for it
 (the escaped markup costs 14 more tokens than its literal spelling) while no
@@ -647,25 +688,47 @@ LLAMA_BACKEND=cpu mix compile
 # var for the model it loads (see test/test_helper.exs).
 mix test
 
-LLAMA_SMOKE_GEN_MODEL=~/Downloads/Qwen3.5-0.8B-UD-Q4_K_XL.gguf \
-LLAMA_SMOKE_EMB_MODEL=~/Downloads/Qwen3-Embedding-0.6B-f16.gguf \
-LLAMA_SMOKE_MTP_MODEL=~/Downloads/Qwen3.6-35B-A3B-MTP-UD-Q4_K_XL.gguf \
-  mix test --include smoke --include embeddings --include slow --include mtp
+# The local model library is ~/Downloads/models, by kind: chat/, decision/,
+# drafts/ (MTP and DFlash sidecars) and embeddings/. `models/` in the repo
+# holds CI's tiny pins only.
+M=~/Downloads/models
+
+LLAMA_SMOKE_GEN_MODEL=$M/chat/Qwen3.5-2B-UD-Q4_K_XL.gguf \
+LLAMA_SMOKE_EMB_MODEL=$M/embeddings/Qwen3-Embedding-0.6B-f16.gguf \
+LLAMA_SMOKE_TOOLS_MODEL=$M/chat/Qwen3.5-0.8B-UD-Q4_K_XL.gguf \
+  mix test --include smoke --include embeddings --include slow --include tools
+
+# Two suites are model-fit sensitive; neither is a regression when it fails on
+# a model CI does not pin (both verified identical at the previous pin):
+#   * PerfAndCachingTest's two zero-draft n-gram tests assert
+#     drafts_accepted > 0. They need a continuation that repeats n-grams.
+#     Qwen3.5-2B and Llama-3.2-1B answer "1, 2, 3, ... 12" — every token new,
+#     so nothing is ever drafted, while the outputs still match greedy decode.
+#   * TestChat's forging *controls* ("special parsing would have been cheaper",
+#     "the forged text holds no special token") do not hold for every template:
+#     Muse Glimmer 1.5 escapes `<|`, and gpt-oss-20b's harmony rendering spells
+#     no special-token text at all. The guard assertion itself passes.
 
 # A second embedding model worth running: embeddinggemma-2 has n_embd_out
 # (768) != n_embd (512) and defaults to mean pooling, which together caught
 # two bugs in v0.8.56 that Qwen3-Embedding (last pooling, equal widths) cannot.
-LLAMA_SMOKE_EMB_MODEL=~/Downloads/embeddinggemma-2-Q8_0.gguf \
+LLAMA_SMOKE_EMB_MODEL=$M/embeddings/embeddinggemma-2-Q8_0.gguf \
   mix test --include embeddings
 
 # The decision tags: the tiny laya/openjev pair that CI uses, and the real
 # Clef Flash (9B) behind its own tag because no tiny clef exists.
-LLAMA_SMOKE_DECISION_LAYA_MODEL=~/Downloads/tinylaya-for-testing-Q8_0.gguf \
-LLAMA_SMOKE_DECISION_OPENJEV_MODEL=~/Downloads/tinyopenjev-for-testing-Q8_0.gguf \
+LLAMA_SMOKE_DECISION_LAYA_MODEL=$M/decision/tinylaya-for-testing-Q8_0.gguf \
+LLAMA_SMOKE_DECISION_OPENJEV_MODEL=$M/decision/tinyopenjev-for-testing-Q8_0.gguf \
   mix test --include decision
 
-LLAMA_SMOKE_DECISION_CLEF_MODEL=~/Downloads/Cloudflare_clef-flash-Q8_0.gguf \
+LLAMA_SMOKE_DECISION_CLEF_MODEL=$M/decision/Cloudflare_clef-flash-Q8_0.gguf \
   mix test --include decision_clef
+
+# DFlash speculative decoding: Inkling-2-Mini with its converted drafter, and
+# Muse Glimmer 1.5 with dflash-Muse-Glimmer-1.5-30B.
+LLAMA_SMOKE_DFLASH_MODEL=$M/chat/Inkling-2-Mini-Q8_0.gguf \
+LLAMA_SMOKE_DFLASH_DRAFT_MODEL=$M/drafts/Inkling-2-Mini-DFlash2-BF16.gguf \
+  mix test --include dflash
 
 # lfm2-d1, lfm2-d1-omni, lfm3-d1, vllm-decision2 and vllm-d3 have no tag:
 # check them with scripts/decision_compare.exs (below) on d1-3B,
@@ -684,17 +747,18 @@ LLAMA_SMOKE_DECISION_CLEF_MODEL=~/Downloads/Cloudflare_clef-flash-Q8_0.gguf \
 # openbmb-minicpm-ocr-jev is not supported (two images per request), so there
 # is nothing to compare.
 
-LLAMA_SMOKE_MTP_MODEL=~/Downloads/Qwen3.8-27B-Q4_K_M.gguf \
-LLAMA_SMOKE_MTP_DRAFT_MODEL=~/Downloads/mtp-Qwen3.8-27B-Q4_0.gguf \
+LLAMA_SMOKE_MTP_MODEL=$M/chat/Qwen3.8-27B-Q4_K_M.gguf \
+LLAMA_SMOKE_MTP_DRAFT_MODEL=$M/drafts/mtp-Qwen3.8-27B-Q4_0.gguf \
   mix test --include mtp_sidecar
 
 # The Qwen pair is required: MTPSidecarTest has no skip and calls path!/1.
 # Add the E4B pair to also run MTPE4BSidecarTest. Unset E4B vars skip that
-# module, so the Qwen-only command above stays green.
-LLAMA_SMOKE_MTP_MODEL=~/Downloads/Qwen3.8-27B-Q4_K_M.gguf \
-LLAMA_SMOKE_MTP_DRAFT_MODEL=~/Downloads/mtp-Qwen3.8-27B-Q4_0.gguf \
-LLAMA_SMOKE_MTP_E4B_MODEL=~/Downloads/gemma-4-E4B-it-Q4_K_M.gguf \
-LLAMA_SMOKE_MTP_E4B_DRAFT_MODEL=~/Downloads/mtp-gemma-4-E4B-it-Q8_0.gguf \
+# module, so the Qwen-only command above stays green (the library has no E4B
+# pair; the Qwen4-35B-A3B shards and mtp-Qwen4-35B-A3B-Q8_0 are a second one).
+LLAMA_SMOKE_MTP_MODEL=$M/chat/Qwen3.8-27B-Q4_K_M.gguf \
+LLAMA_SMOKE_MTP_DRAFT_MODEL=$M/drafts/mtp-Qwen3.8-27B-Q4_0.gguf \
+LLAMA_SMOKE_MTP_E4B_MODEL=~/Downloads/models/chat/gemma-4-E4B-it-Q4_K_M.gguf \
+LLAMA_SMOKE_MTP_E4B_DRAFT_MODEL=~/Downloads/models/drafts/mtp-gemma-4-E4B-it-Q8_0.gguf \
   mix test --include mtp_sidecar
 
 # :rpc_live needs an RPC build AND a reachable worker, and must run with no

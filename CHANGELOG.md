@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.8.85
+
+llama.cpp bumped from `075e6c75d` to `9835ebd03` (204 commits, `b13721`). No binding API changes; prompts and tokenization are unchanged.
+
+- **Chat**: upstream replaced the per-template handler function pointer with a `common_chat_dialect` class and added reasoning-effort caps (#35332), made the Muse Glimmer/Spark parser token aware (#35283) and fixed union-typed tool arguments in it (#35590), and honours a JSON schema in the Kimi K2 parser (#35194). The binding calls `common_chat_templates_apply` and `common_chat_parse`, so rendering and reply parsing follow upstream unchanged. Upstream's new tool prompt hint (#33394, `prompt_hints`, on by default) does **not** reach prompts built here: it fires only for a named or `allowed_tools` choice, and `LlamaCppEx.Chat` resolves `:tool_choice` to `"auto"`, `"none"` or `"required"` after filtering the tools itself.
+- **Jinja**: `replace` takes a count argument (#35652), `str.isalnum()` exists (#35654), and `sort`, `min`, `max`, `unique` and `dictsort` respect `case_sensitive` (#35691). The caller-text guard's assumptions (`tojson`, `trim`, `upper`, `lower` leave ASCII digits, `@` and `_` alone) still hold.
+- **Tokenizer**: fixes Unicode case splitting for the GPT4O and TEKKEN pre-tokenizers (#35163), AFMOE/SUPERBPE/TINY_AYA/LAGUNA pre-tokenization (#35303), and splits digits individually for DeepSeek LLM (#35304). Only `llama_vocab_get_bpe_pre` changed, so `input_tokenize.cpp` is untouched.
+- **Models**: adds Quark (#34041), GLM-5.4 text (#35707) and Relic-Y2K-20B-Chat (#35159); reads GLM-4 eps and context length from HF-format checkpoints (#33780); sets `n_rot` for plamo2 (#35789); defaults GPT-NeoX to GELU_ERF and saves the hidden activation in metadata (#33441); validates `pooling_type` from the GGUF (#35171) and rejects nemotron-h `group_count=0` (#35492) and minimax-01 `full_attention_interval=0` (#35489) instead of dividing by zero on load.
+- **Context & KV cache**: `llama_context_params` gains `kv_offload_dir` (#34174), which maps the K/V of sparse attention layers to a file on Linux and macOS. It defaults to off and the binding does not set it. MoE cache gains warmup (#35301), stops double-counting speculative pages on Apple (#34961), and documents its environment variables (#35385).
+- **Speculative decoding**: DFlash target features are gathered on the target device (#35642), draft devices are checked for feature-buffer access (#35226), and DFlash2 drops redundant copies and repeats (#35371).
+- **Metal**: adds BF16 operator support (#33989) and TQ1_0 ternary matmul (#35093), fixes misaligned matrix loads in `mul_mm` (#35659), copies transposed sources in tiles (#34426), and drops the MetalKit framework (#34287) — the `Makefile` now links `-framework Metal` alone.
+- **CUDA**: re-quantizes q2_K, Q3_K, iq2_xs and iq2_s to q8_0 on load for MMQ (#35103, #35144, #35243, #35307), groups MMVQ mat-vecs that share `src1` (#34307), picks cuBLAS over MMQ by `ne11` analysis on sm_80 (#35247), overlaps MoE shared experts with in-graph cache fills (#35512), adds BF16 gated-delta-net decode fusions (#34787), and fixes internal-op crashes on older drivers (#35378).
+- **CPU**: adds an SVE i8mm path for `ggml_vec_dot_q8_0_q8_0` (#33545), uses fused multiply-add in the q4_K/q8_K NEON i8mm path (#33543), computes GLU in place (#34944), and fixes `1 + erf` cancellation in the exact GELU (#35117).
+- **RPC**: unchanged at protocol 12.0.0 (`GGML_OP_COUNT` 101); a v0.8.82 worker and a v0.8.85 client interoperate. Upstream's three defects the binding works around (the `-mcpu=native` probe, `-sm tensor` with a non-CUDA device, `ggml_backend_rpc_start_server` returning `void`) were re-checked and all still stand.
+
 ## v0.8.84
 
 - **Security**: the optional Hub client now requires Req 0.6.1, Mint 1.12.1
