@@ -613,6 +613,47 @@ fallback (#34983) and Aion's RSTRIP markers; `tokenizer_st_partition`,
 (`server-decision.{h,cpp}` untouched; the `server-context.cpp` commits are
 #33562, #32358 and #34318), so the port stays "Ported at" `bca9a7498`.
 
+Re-checked at `9835ebd03` (b13721), covering the 204 commits from
+`075e6c75d`, as a source diff: #1, #2 and #3 are as above.
+`ggml-cpu/CMakeLists.txt`, `ggml/include/ggml.h`, `ggml-rpc.h` and
+`ggml-rpc.cpp` were not touched, so the `-mcpu=native` probe is unchanged and
+the RPC protocol stays 12.0.0 with `GGML_OP_COUNT` 101 (the only `ggml-rpc`
+change is its `CMakeLists.txt` linking `network` on Haiku, #33168);
+`ggml_backend_rpc_start_server` still returns `void`. The `ggml-cuda.cu` diff
+is MMQ re-quantization on load, MMVQ launch simplification, cuBLAS/MMQ
+selection on sm_80 and graph-optimize work, none of it near
+`ggml_backend_cuda_comm_init`. Not re-measured: no Spark for this bump.
+
+`llama.h` adds `llama_context_params::kv_offload_dir` (#34174), a directory
+for the mapped K/V file of the sparse attention layers;
+`llama_model_default_params` and `llama_context_default_params` are otherwise
+untouched and the new field defaults to `nullptr`, which the NIF inherits.
+`src/llama-ext.h` adds `llama_batch_ext_add_embd_tensor` and
+`llama_model_n_layer_offload` (both for mtmd, which this build does not link)
+and `LLAMA_MAX_POOL_SPANS`. `src/llama-vocab.cpp` only changes
+`llama_vocab_get_bpe_pre` (#35163, #35303, #35304);
+`tokenizer_st_partition`, `cache_special_tokens` and the BOS/EOS/SEP rules are
+untouched, so `input_tokenize.cpp` needs nothing.
+
+`common/chat.h` replaces the `common_chat_params_init_fn` function pointer
+with a `common_chat_dialect` class per template and drops
+`common_chat_try_specialized_template` (#35332); the NIF calls neither, only
+`common_chat_templates_init`/`_apply`/`common_chat_parse`, so it is unaffected.
+`common_chat_templates_inputs` gains `prompt_hints` (default true, #33394),
+which appends a tool hint to the last user message — but only for a named or
+`allowed_tools` choice, and `LlamaCppEx.Chat` sends `"auto"`, `"none"` or
+`"required"` after filtering the tools itself, so `common_chat_tool_choice`
+reaches the template with an empty `allowed` list and no hint is injected.
+`common_batch` gains an `embd_source` indirection (#35055, #35273) used by
+mtmd; the MTP path's plain `add_embd` entries are unchanged.
+
+`ggml-metal` dropped its MetalKit dependency (#34287), so the `Makefile` links
+`-framework Metal` alone on a Metal build.
+
+No decision code changed except vllm-d3 video input
+(`can_use_videos`, #35240), which is libmtmd-only, so the port stays
+"Ported at" `bca9a7498`.
+
 Muse Glimmer 1.5's template escapes `<|` in every piece of caller text it
 renders, so `TestChat.assert_content_cannot_forge_turns` does not hold for it
 (the escaped markup costs 14 more tokens than its literal spelling) while no

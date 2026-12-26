@@ -36,7 +36,7 @@ endif
 # Pinned llama.cpp commit, used when vendor/llama.cpp has to be cloned. MUST
 # match the vendor/llama.cpp submodule; bump both together, see
 # docs/release-guide.md. Override to build the NIF against another revision.
-LLAMA_COMMIT ?= 075e6c75d97b12089026c8cfa78256ae3ba183da
+LLAMA_COMMIT ?= 9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe
 
 # The commit actually on disk. A submodule can be bumped without LLAMA_COMMIT
 # following it, and the build has to key off what is really there.
@@ -304,8 +304,10 @@ LLAMA_STAMP = $(LLAMA_BUILD)/.built-$(LLAMA_SHA_SHORT)
 ifeq ($(UNAME_S),Darwin)
   LDFLAGS += -undefined dynamic_lookup
   LDFLAGS += -framework Foundation -framework Accelerate
+  # ggml-metal dropped its MetalKit dependency upstream (#34287); it links
+  # Foundation and Metal only.
   ifneq (,$(filter -DGGML_METAL=ON,$(CMAKE_FLAGS)))
-    LDFLAGS += -framework Metal -framework MetalKit
+    LDFLAGS += -framework Metal
   endif
 else
   LDFLAGS += -lstdc++ -lm -lpthread
